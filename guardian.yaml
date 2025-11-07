@@ -1,0 +1,61 @@
+# Guardian Agent Configuration
+
+# Policy rules (Rego format or plain text descriptions)
+policies:
+  - "no external http post except approved domains"
+  - "mask pii fields before log write"
+  - "require human review for model retrain"
+
+# Paths to Rego policy files
+policy_paths:
+  # - "./policies/base.rego"
+  # - "./policies/security.rego"
+
+# LLM Reasoner configuration
+reasoner:
+  model: "local:mistral-7b"  # Use Ollama model name
+  temperature: 0.0
+  max_tokens: 512
+  base_url: "http://localhost:11434"  # Ollama default
+
+# Capability/token gate configuration
+capabilities:
+  ttl_seconds: 300  # 5 minutes
+  # secret_key: auto-generated if not provided
+  algorithm: "HS256"
+
+# Immutable logging configuration
+logging:
+  log_path: "/var/lib/guardian/log.jsonl"
+  # signing_key_path: auto-generated if not provided
+  rotate_size_mb: 100
+
+# Optional: Audit collector URL for remote logging
+# audit_collector_url: "http://localhost:9090/api/v1/audit"
+
+# Optional: Device ID (auto-generated if not provided)
+# device_id: "guardian-001"
+
+# Performance optimizations
+cache:
+  enable: true
+  ttl_seconds: 300
+  max_size: 1000
+
+# Hot reload configuration
+enable_hot_reload: true
+
+# Rate limiting configuration
+enable_rate_limiting: false
+rate_limits:
+  # Per-action limits
+  "action:file_write":
+    capacity: 100
+    refill_rate: 10  # requests per second
+  "action:llm_inference":
+    capacity: 50
+    refill_rate: 5
+  # Per-user limits (default)
+  "user:default":
+    capacity: 1000
+    refill_rate: 100
