@@ -1,0 +1,302 @@
+# Default values for guardian-agent
+# This is a YAML-formatted file.
+
+# Global settings
+global:
+  imageRegistry: ""
+  imagePullSecrets: []
+
+# Image configuration
+image:
+  registry: ghcr.io
+  repository: yourusername/guardian-agent
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+# Image pull secrets
+imagePullSecrets: []
+
+# Service account
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# Pod security context
+podSecurityContext:
+  fsGroup: 1000
+  runAsNonRoot: true
+  runAsUser: 1000
+
+# Container security context
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: false
+
+# Deployment configuration
+replicaCount: 1
+
+# Resource limits and requests
+resources:
+  limits:
+    cpu: 500m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 64Mi
+
+# Node selector
+nodeSelector: {}
+
+# Tolerations
+tolerations: []
+
+# Affinity
+affinity: {}
+
+# Pod disruption budget
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# Horizontal Pod Autoscaler
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 80
+  targetMemoryUtilizationPercentage: 80
+
+# Service configuration
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+# Ingress configuration
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: guardian.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# Guardian Agent configuration
+config:
+  # Policy configuration
+  policies:
+    - "no external http post except approved domains"
+    - "mask pii fields before log write"
+    - "require human review for model retrain"
+  
+  policyPaths:
+    - "/app/policies/base.rego"
+  
+  # OPA server URL (optional)
+  opaUrl: ""
+  
+  # LLM Reasoner configuration
+  reasoner:
+    enabled: false
+    model: "local:mistral-7b"
+    temperature: 0.0
+    maxTokens: 512
+    baseUrl: "http://localhost:11434"
+  
+  # Capability/token gate configuration
+  capabilities:
+    ttlSeconds: 300
+    algorithm: "HS256"
+  
+  # Logging configuration
+  logging:
+    logPath: "/var/lib/guardian/log.jsonl"
+    rotateSizeMb: 100
+  
+  # Cache configuration
+  cache:
+    enable: true
+    ttlSeconds: 300
+    maxSize: 1000
+  
+  # Hot reload
+  enableHotReload: true
+  
+  # Rate limiting
+  enableRateLimiting: false
+  rateLimits: {}
+  
+  # Phase 1: Retention configuration
+  retention:
+    enabled: true
+    defaultPolicy:
+      retentionDays: 90
+      archiveAfterDays: 30
+      archiveLocation: ""
+      deletionEnabled: true
+      legalHoldOverride: true
+    cronSchedule: "0 2 * * *"
+  
+  # Phase 1: PII detection configuration
+  pii:
+    enabled: true
+    defaultMethod: "Hash"
+    perTypeMethods:
+      SSN: "Mask"
+      Email: "Hash"
+      CreditCard: "Mask"
+      PhoneNumber: "Mask"
+      IPAddress: "Hash"
+    whitelist: []
+    blacklist: []
+  
+  # Phase 1: Encryption configuration
+  encryption:
+    enabled: false
+    algorithm: "Aes256Gcm"
+    keySource:
+      type: "Local"
+      path: "/var/lib/guardian/keys/encryption_key"
+    keyRotationDays: 90
+    encryptArchived: true
+    encryptRotated: true
+  
+  # Phase 1: RBAC configuration
+  rbac:
+    enabled: true
+    auditAccess: true
+    users: {}
+    rolePermissions:
+      Admin:
+        - "ReadLogs"
+        - "ReadLogsFiltered"
+        - "WriteLogs"
+        - "DeleteLogs"
+        - "ExportLogs"
+        - "ManagePolicies"
+        - "ManageRetention"
+        - "ManageEncryption"
+        - "ManageRBAC"
+      Auditor:
+        - "ReadLogs"
+        - "ReadLogsFiltered"
+        - "ExportLogs"
+  
+  # MCP Monitoring configuration
+  mcp:
+    enabled: false
+    monitorToolCalls: true
+    monitorResources: true
+    monitorPrompts: true
+    validateToolCalls: true
+    validateResources: true
+    blockUnauthorizedTools: false
+    blockUnauthorizedResources: false
+    allowedToolPatterns: []
+    blockedToolPatterns:
+      - "^.*delete.*$"
+      - "^.*exec.*$"
+      - "^.*eval.*$"
+    allowedResourcePatterns: []
+    blockedResourcePatterns:
+      - "^file:///etc/.*$"
+      - "^file:///root/.*$"
+      - "^file://.*/\\.(env|key|pem)$"
+
+# Policy files (will be mounted as ConfigMap)
+policies:
+  base.rego: |
+    package guardian
+    
+    default allow = false
+    
+    # Allow file writes to /tmp
+    allow {
+        input.action.type == "file_write"
+        input.action.resource = startswith("/tmp/")
+    }
+    
+    # Deny writes to system directories
+    deny {
+        input.action.type == "file_write"
+        input.action.resource = startswith("/etc/")
+    }
+
+# Persistent volume for logs
+persistence:
+  enabled: true
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  size: 10Gi
+  annotations: {}
+
+# Environment variables
+env: []
+  # - name: AWS_REGION
+  #   value: "us-east-1"
+  # - name: AWS_ACCESS_KEY_ID
+  #   valueFrom:
+  #     secretKeyRef:
+  #       name: aws-credentials
+  #       key: access-key-id
+
+# Secrets (for signing keys, encryption keys, etc.)
+secrets:
+  signingKey: ""
+  encryptionKey: ""
+
+# Network policy
+networkPolicy:
+  enabled: false
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+
+# Service mesh integration
+serviceMesh:
+  enabled: false
+  type: "" # istio, linkerd, etc.
+
+# Monitoring
+monitoring:
+  enabled: false
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+# Liveness and readiness probes
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /health
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# Sidecar mode (for deploying alongside other containers)
+sidecar:
+  enabled: false
+  # When enabled, Guardian Agent runs as a sidecar container
+  # in the same pod as the main application
+

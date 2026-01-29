@@ -16,6 +16,6 @@ else
     echo "Building server..."
     cargo build --release --features server
     echo "Server built successfully!"
-    echo "Binary: target/release/guardian"
+    echo "Binary: target/release/guardian-server"
 fi
 

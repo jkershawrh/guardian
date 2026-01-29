@@ -2,28 +2,172 @@
 
 use guardian::{
     GuardianConfig, GuardianAgent, ServerState, start_server,
+    middleware::{RateLimitStore, LockoutStore, SessionStore},
+    BackupManager,
 };
+#[cfg(feature = "mfa")]
+use guardian::MfaStore;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing_subscriber;
+use tracing_subscriber::EnvFilter;
+use tokio_cron_scheduler::{Job, JobScheduler};
+
+/// Convert 5-field cron (min hour day month dow) to 6-field (sec min hour day month dow) for tokio-cron-scheduler.
+fn retention_cron_to_six_field(cron: &str) -> String {
+    let parts: Vec<&str> = cron.split_whitespace().collect();
+    if parts.len() == 5 {
+        format!("0 {}", cron) // prepend second 0
+    } else {
+        cron.to_string()
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize tracing
-    tracing_subscriber::fmt::init();
-
-    // Load configuration
+    // Load configuration first (needed for log level and format)
     let config_path = std::env::var("GUARDIAN_CONFIG")
         .unwrap_or_else(|_| "guardian.yaml".to_string());
     let config = GuardianConfig::from_file(&PathBuf::from(config_path))
         .unwrap_or_else(|_| GuardianConfig::default());
 
+    // Initialize tracing with configurable level and JSON format
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(&config.logging.level));
+    if config.logging.json_format {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(env_filter)
+            .with_target(true)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_target(true)
+            .init();
+    }
+
+    // Rate limit config and store (from config before agent consumes it)
+    let rate_limit_config = config.rate_limiting.clone();
+    let rate_limit_store = Arc::new(RateLimitStore::new(
+        rate_limit_config.default_capacity,
+        rate_limit_config.default_refill_rate,
+    ));
+
+    // Retention config for scheduler (before agent consumes config)
+    let retention_config = config.retention.clone();
+    let cors_config = config.cors.clone();
+    let backup_config = config.backup.clone();
+    let log_path = config.log_path.clone();
+
     // Initialize agent
     let agent = Arc::new(GuardianAgent::new(config).await?);
 
-    // Create server state
+    // Start retention cron job when retention is enabled
+    if retention_config.enabled {
+        let cron_expr = retention_cron_to_six_field(&retention_config.cron_schedule);
+        if let Ok(schedule) = cron_expr.parse::<cron::Schedule>() {
+            let agent_retention = agent.clone();
+            let job = Job::new_async(schedule, move |_uuid, _lock| {
+                let a = agent_retention.clone();
+                Box::pin(async move {
+                    if let Err(e) = a.process_retention().await {
+                        tracing::warn!("Retention job failed: {}", e);
+                    }
+                })
+            });
+            if let Ok(job) = job {
+                if let Ok(sched) = JobScheduler::new().await {
+                    if sched.add(job).await.is_ok() {
+                        tokio::spawn(async move {
+                            let _ = sched.start().await;
+                        });
+                        tracing::info!("Retention scheduler started (cron: {})", retention_config.cron_schedule);
+                    }
+                }
+            }
+        }
+    }
+
+    // Backup: create manager and optional cron job
+    let config_path = std::env::var("GUARDIAN_CONFIG").ok().map(PathBuf::from);
+    let (backup_manager, last_backup_result) = if backup_config.enabled && backup_config.local_path.is_some() {
+        let manager = BackupManager::new(
+            backup_config.clone(),
+            log_path.clone(),
+            config_path.clone(),
+        );
+        let backup_manager = Arc::new(manager);
+        let last_result = Arc::new(tokio::sync::RwLock::new(None));
+        let cron_expr = {
+            let parts: Vec<&str> = backup_config.cron_schedule.split_whitespace().collect();
+            if parts.len() == 5 {
+                format!("0 {}", backup_config.cron_schedule)
+            } else {
+                backup_config.cron_schedule.clone()
+            }
+        };
+        if let Ok(schedule) = cron_expr.parse::<cron::Schedule>() {
+            let backup_manager_job = backup_manager.clone();
+            let last_result_job = last_result.clone();
+            let job = tokio_cron_scheduler::Job::new_async(schedule, move |_uuid, _lock| {
+                let mgr = backup_manager_job.clone();
+                let last = last_result_job.clone();
+                Box::pin(async move {
+                    if let Ok(result) = mgr.run_backup().await {
+                        let mut w = last.write().await;
+                        *w = Some(result);
+                    }
+                })
+            });
+            if let Ok(job) = job {
+                if let Ok(sched) = tokio_cron_scheduler::JobScheduler::new().await {
+                    if sched.add(job).await.is_ok() {
+                        tokio::spawn(async move {
+                            let _ = sched.start().await;
+                        });
+                        tracing::info!("Backup scheduler started (cron: {})", backup_config.cron_schedule);
+                    }
+                }
+            }
+        }
+        (Some(backup_manager), last_result)
+    } else {
+        (None, Arc::new(tokio::sync::RwLock::new(None)))
+    };
+
+    // Create server state (auth and TLS config from agent)
+    let mut auth_config = agent.auth_config().clone();
+    // Resolve JWT secret from env if not in config (production: GUARDIAN_JWT_SECRET)
+    if auth_config.jwt_secret.is_none() {
+        auth_config.jwt_secret = std::env::var("GUARDIAN_JWT_SECRET").ok();
+    }
+    let tls_config = agent.tls_config().clone();
+    let lockout_store = Arc::new(LockoutStore::new(
+        auth_config.lockout_max_attempts,
+        auth_config.lockout_duration_minutes,
+    ));
+    let session_store = Arc::new(SessionStore::new(
+        auth_config.session_ttl_minutes,
+        auth_config.max_sessions_per_user,
+    ));
+    #[cfg(feature = "mfa")]
+    let mfa_store = Some(Arc::new(MfaStore::new(
+        auth_config.mfa_issuer.clone().unwrap_or_else(|| "Guardian Agent".to_string()),
+    )));
+
     let state = ServerState {
         agent,
+        auth_config,
+        tls_config,
+        rate_limit_config,
+        rate_limit_store,
+        lockout_store,
+        session_store,
+        cors_config,
+        #[cfg(feature = "mfa")]
+        mfa_store,
+        backup_manager,
+        last_backup_result,
     };
 
     // Get port from environment or default

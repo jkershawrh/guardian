@@ -1,0 +1,117 @@
+# Docker Compose setup for Guardian Agent with full compliance features
+# Sidecar pattern with retention, PII, encryption, RBAC
+
+version: '3.8'
+
+services:
+  # Your application
+  app:
+    image: your-app:latest
+    ports:
+      - "8080:8080"
+    environment:
+      - GUARDIAN_URL=http://guardian:8080
+    depends_on:
+      - guardian
+    networks:
+      - guardian-network
+
+  # Guardian Agent sidecar
+  guardian:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: guardian:latest
+    ports:
+      - "8080:8080"
+    environment:
+      - GUARDIAN_CONFIG=/app/guardian.yaml
+      - PORT=8080
+      - RUST_LOG=info
+      # AWS credentials for KMS (if using AWS encryption)
+      - AWS_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+    volumes:
+      # Configuration
+      - ./guardian.yaml:/app/guardian.yaml:ro
+      - ./policies:/app/policies:ro
+      # Logs (persistent)
+      - guardian-logs:/var/lib/guardian
+      # Encryption keys (secure)
+      - guardian-keys:/var/lib/guardian/keys
+    networks:
+      - guardian-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+        reservations:
+          memory: 64M
+          cpus: '0.1'
+
+  # OPA server (optional, for policy validation)
+  opa:
+    image: openpolicyagent/opa:latest
+    command:
+      - "run"
+      - "--server"
+      - "--log-level=info"
+    ports:
+      - "8181:8181"
+    volumes:
+      - ./policies:/policies:ro
+    networks:
+      - guardian-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8181/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # Ollama (optional, for LLM reasoning)
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    networks:
+      - guardian-network
+    restart: unless-stopped
+    # Note: Requires significant memory (4-8GB) for LLM models
+
+volumes:
+  guardian-logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/data/logs
+  guardian-keys:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/data/keys
+      # Set restrictive permissions
+      mode: '0600'
+  ollama-data:
+    driver: local
+
+networks:
+  guardian-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+

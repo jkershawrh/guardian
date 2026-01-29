@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "guardian-agent.fullname" . }}
+  labels:
+    {{- include "guardian-agent.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "guardian-agent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/policies: {{ include (print $.Template.BasePath "/configmap-policies.yaml") . | sha256sum }}
+      labels:
+        {{- include "guardian-agent.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "guardian-agent.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+      - name: guardian
+        securityContext:
+          {{- toYaml .Values.securityContext | nindent 10 }}
+        image: "{{ include "guardian-agent.image" . }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        env:
+        - name: GUARDIAN_CONFIG
+          value: "/app/guardian.yaml"
+        - name: PORT
+          value: "8080"
+        {{- range .Values.env }}
+        - {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- if .Values.secrets.signingKey }}
+        - name: GUARDIAN_SIGNING_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "guardian-agent.fullname" . }}-secrets
+              key: signing-key
+        {{- end }}
+        {{- if .Values.secrets.encryptionKey }}
+        - name: GUARDIAN_ENCRYPTION_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "guardian-agent.fullname" . }}-secrets
+              key: encryption-key
+        {{- end }}
+        livenessProbe:
+          {{- toYaml .Values.livenessProbe | nindent 10 }}
+        readinessProbe:
+          {{- toYaml .Values.readinessProbe | nindent 10 }}
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+        volumeMounts:
+        - name: config
+          mountPath: /app/guardian.yaml
+          subPath: guardian.yaml
+          readOnly: true
+        - name: policies
+          mountPath: /app/policies
+          readOnly: true
+        - name: logs
+          mountPath: /var/lib/guardian
+        - name: keys
+          mountPath: /var/lib/guardian/keys
+          readOnly: false
+      volumes:
+      - name: config
+        configMap:
+          name: {{ include "guardian-agent.fullname" . }}-config
+      - name: policies
+        configMap:
+          name: {{ include "guardian-agent.fullname" . }}-policies
+      - name: logs
+        {{- if .Values.persistence.enabled }}
+        persistentVolumeClaim:
+          claimName: {{ include "guardian-agent.fullname" . }}-logs
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+      - name: keys
+        secret:
+          secretName: {{ include "guardian-agent.fullname" . }}-secrets
+          defaultMode: 0600
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+

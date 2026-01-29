@@ -15,6 +15,13 @@ A lightweight, high-performance safety coprocessor for AI workflows and infrastr
 - 🌍 **Cross-platform** - Linux, macOS, Windows, ARM, x86_64
 - 🔒 **Memory safe** - No GC, compile-time safety guarantees
 
+## 📌 Status & Production Use
+
+**Currently in beta.** Suitable for evaluation, development, and non-critical deployments.
+
+- **Production:** Use behind a **reverse proxy** (nginx, Caddy, Traefik) for TLS (HTTPS). Native TLS is not yet implemented; the server runs HTTP only.
+- **Limitations:** Per-route RBAC is planned (any authenticated user can call any protected route today). Audit log and MFA secrets are in-memory and do not persist across restarts. See [docs/FULL_SYSTEM_ANALYSIS.md](docs/FULL_SYSTEM_ANALYSIS.md) for a full analysis and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment guidance.
+
 ## 🎯 What Is Guardian Agent?
 
 Guardian Agent is a **safety coprocessor** — a lightweight runtime that sits beside any system (AI workflow, API, infrastructure pipeline) and continuously validates, reasons, and logs what that system is doing.
@@ -45,6 +52,7 @@ Guardian Agent is a **safety coprocessor** — a lightweight runtime that sits b
 
 ## ✨ Features
 
+### Core Features
 - 🔒 **Policy Validation**: OPA (Open Policy Agent) integration for rule-based validation
 - 🧠 **LLM Reasoning**: Local LLM (Ollama) for gray-area policy decisions
 - 🎫 **Capability Gates**: Short-lived JWT tokens for privileged actions
@@ -55,6 +63,32 @@ Guardian Agent is a **safety coprocessor** — a lightweight runtime that sits b
 - 🌍 **Cross-Platform**: Linux, macOS, Windows, ARM, x86_64
 - 🐳 **Docker Ready**: Multi-architecture Docker images
 - 📦 **Single Binary**: No dependencies, easy deployment
+
+### Enterprise Compliance Features (NEW!)
+
+#### Phase 1: Critical Compliance
+- 📅 **Data Retention Policies**: Automatic log archival and deletion with legal hold support (HIPAA, GDPR, PCI-DSS)
+- 🔍 **PII Detection & Redaction**: Automatic detection and redaction of SSN, email, credit cards, etc. (HIPAA, GDPR, PCI-DSS)
+- 🔐 **Encryption at Rest**: AES-256-GCM encryption with KMS integration (AWS KMS, Azure Key Vault, HashiCorp Vault) (HIPAA, PCI-DSS)
+- 👥 **RBAC for Log Access**: Role-based access control with audit logging (SOC 2, HIPAA, PCI-DSS, GDPR)
+
+#### Phase 2: Important Compliance
+- 📋 **Compliance Reporting**: Automated reports for SOC 2, HIPAA, GDPR, PCI-DSS, ISO 27001
+- ⚖️ **Legal Hold**: Litigation hold with log preservation (SOC 2, HIPAA, GDPR)
+- 🔎 **Forensic Capabilities**: Log querying, search, and timeline generation (SOC 2, HIPAA, PCI-DSS)
+- 🏢 **Multi-Tenancy Isolation**: Tenant isolation with separate configs and keys (SOC 2, HIPAA, GDPR)
+
+#### Phase 3: Advanced Compliance
+- 🔗 **Chain of Custody**: RFC 3161 timestamping for tamper-proof evidence
+- 📊 **Regulatory Framework Mappings**: Gap analysis and requirement tracking
+- 📈 **Advanced Analytics**: Anomaly detection and compliance risk scoring
+
+#### MCP (Model Context Protocol) Monitoring
+- 🔍 **MCP Protocol Monitoring**: Monitor all MCP communications between AI agents
+- 🛡️ **Tool Call Validation**: Validate and block unauthorized tool calls
+- 🔐 **Resource Access Control**: Control access to resources (files, APIs, etc.)
+- 📝 **MCP Audit Logging**: Complete audit trail of all MCP interactions
+- ⚖️ **Policy Enforcement**: Apply governance policies to MCP traffic
 
 ## 🚀 Quick Start
 
@@ -324,6 +358,81 @@ Prometheus metrics endpoint.
 ### `POST /policies/reload`
 
 Reload policies without restart (hot reload).
+
+### Phase 1: Compliance Endpoints
+
+#### `GET /retention/policies`
+Get current retention policies.
+
+#### `POST /retention/policies`
+Update retention policies.
+
+#### `POST /retention/process`
+Manually trigger retention processing.
+
+#### `GET /legal-hold/holds`
+List all legal holds.
+
+#### `POST /legal-hold/holds`
+Add a legal hold to preserve logs.
+
+#### `POST /pii/test`
+Test PII detection on sample data.
+
+#### `GET /encryption/keys`
+Get encryption key information.
+
+#### `POST /encryption/rotate`
+Rotate encryption keys.
+
+#### `GET /rbac/users`
+List all RBAC users.
+
+#### `POST /rbac/users`
+Create a new RBAC user.
+
+#### `GET /rbac/access-log`
+Get RBAC access audit log.
+
+### Phase 2: Compliance Endpoints
+
+#### `GET /compliance/frameworks`
+List available compliance frameworks.
+
+#### `POST /compliance/reports`
+Generate compliance report for a framework.
+
+#### `GET /compliance/requirements/:framework`
+Get requirements for a compliance framework.
+
+#### `POST /forensics/query`
+Query logs with filters and date ranges.
+
+#### `POST /forensics/timeline`
+Generate timeline of events.
+
+#### `GET /tenants`
+List all tenants (multi-tenancy).
+
+#### `POST /tenants`
+Create a new tenant.
+
+### Phase 3: Advanced Endpoints
+
+#### `GET /chain-of-custody/:id`
+Get chain of custody for a log entry.
+
+#### `GET /regulatory/mappings/:framework`
+Get regulatory framework mappings.
+
+#### `POST /regulatory/gap-analysis/:framework`
+Perform gap analysis for a framework.
+
+#### `GET /analytics/anomalies`
+Detect anomalies in logs.
+
+#### `GET /analytics/risk-score/:framework`
+Calculate compliance risk score.
 
 ## 🌍 Cross-Platform Deployment
 
@@ -803,6 +912,16 @@ curl -X POST http://localhost:8080/capability \
   }'
 ```
 
+## 📚 Documentation
+
+- **[SIDECAR_INTEGRATION_GUIDE.md](SIDECAR_INTEGRATION_GUIDE.md)** - Complete guide for Kubernetes, Docker, and Systemd sidecar deployments
+- **[COMPLIANCE_CONFIGURATION_GUIDE.md](COMPLIANCE_CONFIGURATION_GUIDE.md)** - Guide to configuring enterprise compliance features
+- **[COMPLIANCE_ROADMAP.md](COMPLIANCE_ROADMAP.md)** - Full implementation roadmap and todo list
+- **[COMPLIANCE_AND_GOVERNANCE_ANALYSIS.md](COMPLIANCE_AND_GOVERNANCE_ANALYSIS.md)** - Compliance framework analysis and gaps
+- **[INTEGRATION_ANALYSIS.md](INTEGRATION_ANALYSIS.md)** - Integration patterns and performance analysis
+- **[EPHEMERAL_NANOSERVICE_ANALYSIS.md](EPHEMERAL_NANOSERVICE_ANALYSIS.md)** - Event-driven, serverless architecture patterns
+- **[docs/MCP_MONITORING.md](docs/MCP_MONITORING.md)** - Complete guide to MCP (Model Context Protocol) monitoring and governance
+
 ## 🔗 Integration Examples
 
 ### AI Inference Wrapper
@@ -1085,7 +1204,7 @@ Logs are written in JSONL format with cryptographic signatures:
 
 ## 🤝 Contributing
 
-Contributions welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+Contributions welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines. To report a security vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## 📄 License
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Guardian Agent Retention Job Timer
+Requires=guardian.service
+
+[Timer]
+# Run daily at 2am
+OnCalendar=daily
+OnCalendar=*-*-* 02:00:00
+AccuracySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+

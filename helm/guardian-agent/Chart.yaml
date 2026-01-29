@@ -1,0 +1,20 @@
+apiVersion: v2
+name: guardian-agent
+description: A Helm chart for Guardian Agent - Safety coprocessor for AI workflows and infrastructure
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+keywords:
+  - policy
+  - security
+  - audit
+  - compliance
+  - ai
+  - sidecar
+home: https://github.com/yourusername/GuardianAgent
+sources:
+  - https://github.com/yourusername/GuardianAgent
+maintainers:
+  - name: Guardian Agent Team
+dependencies: []
+

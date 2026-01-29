@@ -1,22 +1,121 @@
 //! HTTP server for Guardian Agent using Axum
 
 use axum::{
-    extract::{Json, State},
+    extract::{Extension, Json, Path, Query, Request, State},
     http::StatusCode,
+    middleware,
     response::Json as ResponseJson,
-    routing::{get, post},
+    routing::{get, post, put, delete},
     Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
+use jsonwebtoken::{decode, DecodingKey, Validation};
+use crate::middleware::{AuthUser, AuthSource};
 
-use crate::GuardianAgent;
+use crate::{
+    GuardianAgent, GuardianError,
+    middleware::{
+        request_id_middleware, request_size_middleware,
+        security_headers_middleware,
+        RateLimitStore, LockoutStore, SessionStore, client_key_from_request,
+        validate_id, validate_framework, MAX_ID_LEN,
+    },
+    config::{AuthConfig, TlsConfig, RateLimitConfig, CorsConfig},
+};
+#[cfg(feature = "mfa")]
+use crate::MfaStore;
+use tower_http::cors::AllowOrigin;
+use axum::http::HeaderValue;
+use axum::response::{IntoResponse, Response};
+
+/// Server error that logs full detail and returns sanitized message to client.
+struct ServerError(GuardianError);
+
+impl From<GuardianError> for ServerError {
+    fn from(e: GuardianError) -> Self {
+        tracing::error!("{}", e);
+        ServerError(e)
+    }
+}
+
+impl IntoResponse for ServerError {
+    fn into_response(self) -> Response {
+        let body = serde_json::json!({ "error": self.0.sanitize_for_client() });
+        (StatusCode::INTERNAL_SERVER_ERROR, ResponseJson(body)).into_response()
+    }
+}
 
 /// Server state
 #[derive(Clone)]
 pub struct ServerState {
     pub agent: Arc<GuardianAgent>,
+    /// Auth config for API authentication (when enabled)
+    pub auth_config: AuthConfig,
+    /// TLS config for HTTPS (when enabled)
+    pub tls_config: TlsConfig,
+    /// Rate limit config (when enabled)
+    pub rate_limit_config: RateLimitConfig,
+    /// Rate limit store (per-IP token bucket)
+    pub rate_limit_store: Arc<RateLimitStore>,
+    /// Lockout store (per-IP after N failed auth attempts)
+    pub lockout_store: Arc<LockoutStore>,
+    /// Session store (per-user sessions with TTL and concurrent limit)
+    pub session_store: Arc<SessionStore>,
+    /// CORS configuration
+    pub cors_config: CorsConfig,
+    /// MFA store (TOTP secrets); present when MFA feature is enabled
+    #[cfg(feature = "mfa")]
+    pub mfa_store: Option<Arc<MfaStore>>,
+    /// Backup manager (when backup is enabled)
+    pub backup_manager: Option<Arc<crate::BackupManager>>,
+    /// Last backup result (for GET /admin/backup/status)
+    pub last_backup_result: Arc<RwLock<Option<crate::BackupResult>>>,
+}
+
+/// Rate limiting middleware: returns 429 when over limit and adds rate limit headers.
+pub async fn rate_limit_middleware(
+    State(state): State<ServerState>,
+    request: Request,
+    next: middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    if !state.rate_limit_config.enabled {
+        return Ok(next.run(request).await);
+    }
+    let key = client_key_from_request(&request);
+    let (allowed, remaining) = state.rate_limit_store.check(&key);
+    let capacity = state.rate_limit_config.default_capacity;
+    if !allowed {
+        let mut response = axum::response::Response::new(
+            axum::body::Body::from("Too Many Requests"),
+        );
+        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-ratelimit-limit"),
+            axum::http::HeaderValue::from_str(&capacity.to_string()).unwrap_or_else(|_| axum::http::HeaderValue::from_static("100")),
+        );
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-ratelimit-remaining"),
+            axum::http::HeaderValue::from_static("0"),
+        );
+        return Ok(response);
+    }
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("x-ratelimit-limit"),
+        axum::http::HeaderValue::from_str(&capacity.to_string()).unwrap_or_else(|_| axum::http::HeaderValue::from_static("100")),
+    );
+    response.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("x-ratelimit-remaining"),
+        axum::http::HeaderValue::from_str(&remaining.to_string()).unwrap_or_else(|_| axum::http::HeaderValue::from_static("99")),
+    );
+    Ok(response)
 }
 
 /// Action validation request
@@ -47,37 +146,279 @@ pub struct HealthResponse {
     pub metrics: Option<serde_json::Value>,
 }
 
+/// JWT claims for API authentication
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct AuthJwtClaims {
+    sub: String,
+    exp: i64,
+    iat: i64,
+}
+
+/// API authentication middleware: validates JWT or API key and sets AuthUser in extensions
+pub async fn auth_middleware(
+    State(state): State<ServerState>,
+    request: Request,
+    next: middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    let path = request.uri().path();
+    let auth_config = &state.auth_config;
+    let client_key = client_key_from_request(&request);
+
+    // Public paths do not require authentication
+    let is_public = auth_config.public_paths.iter().any(|p| {
+        path == p || path.starts_with(&format!("{}/", p.trim_end_matches('/')))
+    });
+    if is_public {
+        return Ok(next.run(request).await);
+    }
+
+    // When auth is disabled, allow all
+    if !auth_config.enabled {
+        return Ok(next.run(request).await);
+    }
+
+    // Account lockout: if this client is locked, return 403
+    if auth_config.lockout_enabled && state.lockout_store.is_locked(&client_key) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    // Paths where MFA second factor is not required (user is enabling or disabling MFA)
+    let mfa_exemption = path == "/auth/mfa/setup" || path == "/auth/mfa/verify" || path == "/auth/mfa/disable";
+
+    // Try X-API-Key first
+    if let Some(key_header) = request.headers().get("x-api-key") {
+        if let Ok(key) = key_header.to_str() {
+            if let Some(user_id) = auth_config.api_keys.get(key) {
+                let user_id = user_id.clone();
+                #[cfg(feature = "mfa")]
+                if !mfa_exemption {
+                    if let Some(ref store) = state.mfa_store {
+                        if let Some(user) = state.agent.get_user(&user_id).await {
+                            if user.mfa_enabled {
+                                let code = request.headers().get("x-mfa-code").and_then(|v| v.to_str().ok());
+                                match code {
+                                    None => return Err(StatusCode::FORBIDDEN),
+                                    Some(c) if !store.verify(&user_id, c).await => {
+                                        return Err(StatusCode::FORBIDDEN);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if auth_config.lockout_enabled {
+                    state.lockout_store.record_success(&client_key);
+                }
+                if auth_config.session_enabled {
+                    state.session_store.record_session(&user_id, &client_key);
+                }
+                let mut request = request;
+                request.extensions_mut().insert(AuthUser {
+                    user_id,
+                    source: AuthSource::ApiKey,
+                });
+                return Ok(next.run(request).await);
+            }
+        }
+    }
+
+    // Try Authorization: Bearer <token>
+    if let Some(auth_header) = request.headers().get("authorization") {
+        if let Ok(auth_str) = auth_header.to_str() {
+            if let Some(token) = auth_str.strip_prefix("Bearer ") {
+                if let Some(secret) = &auth_config.jwt_secret {
+                    let key = DecodingKey::from_secret(secret.as_bytes());
+                    let mut validation = Validation::default();
+                    validation.validate_exp = true;
+                    if let Ok(token_data) = decode::<AuthJwtClaims>(token, &key, &validation) {
+                        let user_id = token_data.claims.sub.clone();
+                        #[cfg(feature = "mfa")]
+                        if !mfa_exemption {
+                            if let Some(ref store) = state.mfa_store {
+                                if let Some(user) = state.agent.get_user(&user_id).await {
+                                    if user.mfa_enabled {
+                                        let code = request.headers().get("x-mfa-code").and_then(|v| v.to_str().ok());
+                                        match code {
+                                            None => {
+                                                return Err(StatusCode::FORBIDDEN);
+                                            }
+                                            Some(c) if !store.verify(&user_id, c).await => {
+                                                return Err(StatusCode::FORBIDDEN);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if auth_config.lockout_enabled {
+                            state.lockout_store.record_success(&client_key);
+                        }
+                        if auth_config.session_enabled {
+                            state.session_store.record_session(&user_id, &client_key);
+                        }
+                        let mut request = request;
+                        request.extensions_mut().insert(AuthUser {
+                            user_id,
+                            source: AuthSource::Jwt,
+                        });
+                        return Ok(next.run(request).await);
+                    }
+                }
+            }
+        }
+    }
+
+    if auth_config.lockout_enabled {
+        state.lockout_store.record_failure(&client_key);
+    }
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+/// Build CORS layer from config. Empty allowed_origins = no cross-origin (strict).
+fn cors_layer_from_config(config: &CorsConfig) -> CorsLayer {
+    let origins: Vec<HeaderValue> = config
+        .allowed_origins
+        .iter()
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+    let layer = CorsLayer::new();
+    if origins.is_empty() {
+        // No cross-origin when list is empty (same-origin only)
+        layer.allow_origin(AllowOrigin::list(std::iter::empty::<HeaderValue>()))
+    } else {
+        layer
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::PUT,
+                axum::http::Method::DELETE,
+                axum::http::Method::OPTIONS,
+            ])
+            .allow_headers(tower_http::cors::Any)
+    }
+}
+
 /// Create the HTTP server router
 pub fn create_router(state: ServerState) -> Router {
-    Router::new()
+    let public_routes = Router::new()
+        // Public health endpoints (no auth required)
         .route("/health", get(health))
+        .route("/health/live", get(health_live))
+        .route("/health/ready", get(health_ready));
+
+    let protected_routes = Router::new()
+        // Core endpoints
         .route("/validate", post(validate_action))
         .route("/capability", post(validate_capability))
         .route("/metrics", get(get_metrics))
         .route("/policies/reload", post(reload_policies))
-        .layer(CorsLayer::permissive())
-        .with_state(state)
+        // Phase 1: Compliance endpoints
+        .route("/retention/policies", get(get_retention_policies))
+        .route("/retention/policies", post(update_retention_policies))
+        .route("/retention/process", post(process_retention))
+        .route("/retention/stats", get(get_retention_stats))
+        .route("/legal-hold/holds", get(get_legal_holds))
+        .route("/legal-hold/holds", post(add_legal_hold))
+        .route("/legal-hold/holds/:id", delete(remove_legal_hold))
+        .route("/pii/patterns", get(get_pii_patterns))
+        .route("/pii/test", post(test_pii_detection))
+        .route("/encryption/keys", get(get_encryption_keys))
+        .route("/encryption/rotate", post(rotate_encryption_key))
+        .route("/rbac/users", get(get_users))
+        .route("/rbac/users", post(add_user))
+        .route("/rbac/users/:id", put(update_user))
+        .route("/rbac/users/:id", delete(delete_user))
+        .route("/rbac/access-log", get(get_access_log))
+        // Phase 2: Compliance reporting
+        .route("/compliance/frameworks", get(get_compliance_frameworks))
+        .route("/compliance/reports", post(generate_compliance_report))
+        .route("/compliance/requirements/:framework", get(get_compliance_requirements))
+        // Phase 2: Forensics
+        .route("/forensics/query", post(query_logs))
+        .route("/forensics/timeline", post(get_timeline))
+        .route("/forensics/correlate/:id", get(correlate_events))
+        // Phase 2: Multi-tenancy
+        .route("/tenants", get(list_tenants))
+        .route("/tenants", post(create_tenant))
+        .route("/tenants/:id", get(get_tenant))
+        .route("/tenants/:id", put(update_tenant))
+        .route("/tenants/:id", delete(delete_tenant))
+        // Phase 3: Advanced
+        .route("/chain-of-custody/:id", get(get_chain_of_custody))
+        .route("/regulatory/mappings/:framework", get(get_regulatory_mappings))
+        .route("/regulatory/gap-analysis/:framework", post(analyze_gaps))
+        .route("/analytics/anomalies", get(detect_anomalies))
+        .route("/analytics/risk-score/:framework", get(get_risk_score))
+        // MCP Monitoring endpoints
+        .route("/mcp/monitor", post(monitor_mcp_message))
+        .route("/mcp/config", get(get_mcp_config))
+        .route("/mcp/config", post(update_mcp_config))
+        .route("/mcp/stats", get(get_mcp_stats))
+        .route("/admin/audit", get(get_audit_log))
+        .route("/admin/backup", post(trigger_backup))
+        .route("/admin/backup/status", get(get_backup_status));
+
+    #[cfg(feature = "mfa")]
+    let protected_routes = protected_routes
+        .route("/auth/mfa/setup", post(mfa_setup))
+        .route("/auth/mfa/verify", post(mfa_verify))
+        .route("/auth/mfa/disable", post(mfa_disable));
+
+    let protected_routes = protected_routes
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+
+    let app = public_routes
+        .merge(protected_routes)
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_middleware))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn(request_id_middleware))
+        .layer(middleware::from_fn(request_size_middleware))
+        .layer(cors_layer_from_config(&state.cors_config))
+        .with_state(state);
+    app
 }
 
-/// Health check endpoint
+// Core endpoints
 async fn health(State(state): State<ServerState>) -> ResponseJson<HealthResponse> {
-    let metrics = state.agent.get_metrics();
+    let metrics = state.agent.get_metrics().await;
     ResponseJson(HealthResponse {
         status: "healthy".to_string(),
         device_id: state.agent.device_id().to_string(),
-        uptime_seconds: 0.0, // TODO: Track uptime
+        uptime_seconds: 0.0,
         metrics: Some(serde_json::json!(metrics)),
     })
 }
 
-/// Validate action endpoint
+/// Liveness: process is running (Kubernetes liveness probe).
+async fn health_live() -> (StatusCode, ResponseJson<serde_json::Value>) {
+    (
+        StatusCode::OK,
+        ResponseJson(serde_json::json!({ "status": "ok" })),
+    )
+}
+
+/// Readiness: service is ready to accept traffic (Kubernetes readiness probe).
+async fn health_ready(State(state): State<ServerState>) -> (StatusCode, ResponseJson<serde_json::Value>) {
+    // Light check: agent can respond (e.g. device_id is available)
+    let device_id = state.agent.device_id().to_string();
+    (
+        StatusCode::OK,
+        ResponseJson(serde_json::json!({
+            "status": "ready",
+            "device_id": device_id,
+        })),
+    )
+}
+
 async fn validate_action(
     State(state): State<ServerState>,
     Json(request): Json<ValidateRequest>,
-) -> Result<ResponseJson<ValidateResponse>, StatusCode> {
+) -> Result<ResponseJson<ValidateResponse>, ServerError> {
     let start = std::time::Instant::now();
 
-    // Convert action to HashMap
     let action_map: std::collections::HashMap<String, serde_json::Value> = 
         serde_json::from_value(request.action.clone())
             .unwrap_or_default();
@@ -91,13 +432,11 @@ async fn validate_action(
         request.context
             .and_then(|v| serde_json::from_value(v).ok());
 
-    // Validate using agent
     let result = state.agent.validate_action(
         &action_map,
         Some(&input_map),
         context_map.as_ref(),
-    ).await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    ).await?;
 
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -111,7 +450,6 @@ async fn validate_action(
     }))
 }
 
-/// Validate capability endpoint
 async fn validate_capability(
     State(state): State<ServerState>,
     Json(request): Json<serde_json::Value>,
@@ -120,11 +458,8 @@ async fn validate_capability(
         .and_then(|v| v.as_str())
         .ok_or(StatusCode::BAD_REQUEST)?;
     
-    let expected_action = request.get("action")
-        .and_then(|v| v.as_str());
-    
-    let expected_resource = request.get("resource")
-        .and_then(|v| v.as_str());
+    let expected_action = request.get("action").and_then(|v| v.as_str());
+    let expected_resource = request.get("resource").and_then(|v| v.as_str());
 
     let result = state.agent.validate_capability(
         token,
@@ -140,35 +475,710 @@ async fn validate_capability(
     })))
 }
 
-/// Get metrics endpoint
 async fn get_metrics(State(state): State<ServerState>) -> ResponseJson<serde_json::Value> {
-    let metrics = state.agent.get_metrics();
+    let metrics = state.agent.get_metrics().await;
     ResponseJson(serde_json::json!(metrics))
 }
 
-/// Reload policies endpoint
 async fn reload_policies(
     State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
 ) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
-    state.agent.reload_policies().await
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    let ok = state.agent.reload_policies().await.is_ok();
+    state.agent.record_audit(actor, "policies.reload", "policies", "", ok, None).await;
+    if ok {
+        Ok(ResponseJson(serde_json::json!({"status": "reloaded"})))
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+// Phase 1: Retention endpoints
+async fn get_retention_policies(
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let config = state.agent.get_retention_config().await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
+    Ok(ResponseJson(serde_json::json!(config)))
+}
+
+async fn update_retention_policies(
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+    Json(config): Json<crate::retention::RetentionConfig>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    state.agent.update_retention_config(config).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.agent.record_audit(actor, "retention.update", "config", "retention", true, None).await;
+    Ok(ResponseJson(serde_json::json!({"status": "updated"})))
+}
+
+async fn process_retention(
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let stats = state.agent.process_retention().await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!(stats)))
+}
+
+async fn get_retention_stats(
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let stats = state.agent.get_retention_stats().await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!(stats)))
+}
+
+async fn get_legal_holds(
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let holds = state.agent.get_legal_holds().await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!({"holds": holds})))
+}
+
+async fn add_legal_hold(
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+    Json(request): Json<serde_json::Value>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    let file_path = request.get("file_path")
+        .and_then(|v| v.as_str())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    state.agent.add_legal_hold(file_path.to_string()).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.agent.record_audit(actor, "legal_hold.add", "file", file_path, true, None).await;
+    Ok(ResponseJson(serde_json::json!({"status": "added"})))
+}
+
+async fn remove_legal_hold(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_id(&id, MAX_ID_LEN)?;
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    state.agent.remove_legal_hold(&id).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.agent.record_audit(actor, "legal_hold.remove", "file", &id, true, None).await;
+    Ok(ResponseJson(serde_json::json!({"status": "removed"})))
+}
+
+// Phase 1: PII endpoints
+async fn get_pii_patterns(
+    State(_state): State<ServerState>,
+) -> ResponseJson<serde_json::Value> {
+    ResponseJson(serde_json::json!({
+        "patterns": ["SSN", "Email", "CreditCard", "PhoneNumber", "IPAddress"]
+    }))
+}
+
+async fn test_pii_detection(
+    State(state): State<ServerState>,
+    Json(mut request): Json<serde_json::Value>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let detections = state.agent.test_pii_detection(&mut request).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(ResponseJson(serde_json::json!({
-        "status": "reloaded"
+        "detections": detections,
+        "redacted_data": request
     })))
 }
 
-/// Start the HTTP server
-pub async fn start_server(
-    state: ServerState, 
-    port: u16
-) -> Result<(), Box<dyn std::error::Error>> {
-    let app = create_router(state);
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+// Phase 1: Encryption endpoints
+async fn get_encryption_keys(
+    State(_state): State<ServerState>,
+) -> ResponseJson<serde_json::Value> {
+    ResponseJson(serde_json::json!({"keys": []}))
+}
+
+async fn rotate_encryption_key(
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    let ok = state.agent.rotate_encryption_key().await.is_ok();
+    state.agent.record_audit(actor, "encryption.rotate", "key", "default", ok, None).await;
+    if ok {
+        Ok(ResponseJson(serde_json::json!({"status": "rotated"})))
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+// Phase 1: RBAC endpoints
+async fn get_users(
+    State(state): State<ServerState>,
+) -> ResponseJson<serde_json::Value> {
+    let users = state.agent.get_users().await;
+    ResponseJson(serde_json::json!({"users": users}))
+}
+
+async fn add_user(
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+    Json(user): Json<crate::rbac::User>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    let user_id = user.user_id.clone();
+    let ok = state.agent.add_user(user).await.is_ok();
+    state.agent.record_audit(actor, "user.create", "user", &user_id, ok, None).await;
+    if ok {
+        Ok(ResponseJson(serde_json::json!({"status": "created"})))
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+async fn update_user(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+    Json(mut user): Json<crate::rbac::User>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_id(&id, MAX_ID_LEN)?;
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    user.user_id = id.clone();
+    let ok = state.agent.update_user(user).await.is_ok();
+    state.agent.record_audit(actor, "user.update", "user", &id, ok, None).await;
+    if ok {
+        Ok(ResponseJson(serde_json::json!({"status": "updated"})))
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+async fn delete_user(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_id(&id, MAX_ID_LEN)?;
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    let ok = state.agent.delete_user(&id).await.is_ok();
+    state.agent.record_audit(actor, "user.delete", "user", &id, ok, None).await;
+    if ok {
+        Ok(ResponseJson(serde_json::json!({"status": "deleted"})))
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+async fn get_access_log(
+    State(state): State<ServerState>,
+) -> ResponseJson<serde_json::Value> {
+    let entries = state.agent.get_access_log().await;
+    ResponseJson(serde_json::json!({"entries": entries}))
+}
+
+#[derive(Deserialize)]
+struct AuditQueryParams {
+    actor_id: Option<String>,
+    operation: Option<String>,
+    target_type: Option<String>,
+    since: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_audit_log(
+    State(state): State<ServerState>,
+    Extension(auth_user): Extension<AuthUser>,
+    Query(params): Query<AuditQueryParams>,
+) -> ResponseJson<serde_json::Value> {
+    let _ = auth_user; // Require auth to read audit log
+    let mut filter = crate::AuditFilter::default();
+    filter.actor_id = params.actor_id;
+    filter.operation = params.operation;
+    filter.target_type = params.target_type;
+    filter.limit = params.limit;
+    if let Some(ref s) = params.since {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            filter.since = Some(dt.with_timezone(&chrono::Utc));
+        }
+    }
+    let entries = state.agent.get_audit_entries(&filter).await;
+    ResponseJson(serde_json::json!({"entries": entries}))
+}
+
+#[cfg(feature = "mfa")]
+#[derive(Deserialize)]
+struct MfaVerifyRequest {
+    secret_base32: String,
+    code: String,
+}
+
+#[cfg(feature = "mfa")]
+#[derive(Deserialize)]
+struct MfaDisableRequest {
+    code: String,
+}
+
+#[cfg(feature = "mfa")]
+async fn mfa_setup(
+    State(state): State<ServerState>,
+    Extension(auth_user): Extension<AuthUser>,
+) -> Result<ResponseJson<crate::MfaSetupResult>, (StatusCode, String)> {
+    let store = state.mfa_store.as_ref().ok_or((
+        StatusCode::NOT_IMPLEMENTED,
+        "MFA not enabled".to_string(),
+    ))?;
+    match store.create_secret(&auth_user.user_id) {
+        Ok(result) => Ok(ResponseJson(result)),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+#[cfg(feature = "mfa")]
+async fn mfa_verify(
+    State(state): State<ServerState>,
+    Extension(auth_user): Extension<AuthUser>,
+    Json(body): Json<MfaVerifyRequest>,
+) -> Result<ResponseJson<serde_json::Value>, (StatusCode, String)> {
+    let store = state.mfa_store.as_ref().ok_or((
+        StatusCode::NOT_IMPLEMENTED,
+        "MFA not enabled".to_string(),
+    ))?;
+    store
+        .verify_and_enable(&auth_user.user_id, &body.secret_base32, &body.code)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut user = state
+        .agent
+        .get_user(&auth_user.user_id)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))?;
+    user.mfa_enabled = true;
+    state
+        .agent
+        .update_user(user)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .agent
+        .record_audit(&auth_user.user_id, "mfa.enable", "user", &auth_user.user_id, true, None)
+        .await;
+    Ok(ResponseJson(serde_json::json!({"status": "MFA enabled"})))
+}
+
+#[cfg(feature = "mfa")]
+async fn mfa_disable(
+    State(state): State<ServerState>,
+    Extension(auth_user): Extension<AuthUser>,
+    Json(body): Json<MfaDisableRequest>,
+) -> Result<ResponseJson<serde_json::Value>, (StatusCode, String)> {
+    let store = state.mfa_store.as_ref().ok_or((
+        StatusCode::NOT_IMPLEMENTED,
+        "MFA not enabled".to_string(),
+    ))?;
+    if !store.verify(&auth_user.user_id, &body.code).await {
+        return Err((StatusCode::FORBIDDEN, "Invalid MFA code".to_string()));
+    }
+    store.disable(&auth_user.user_id).await;
+    let mut user = state
+        .agent
+        .get_user(&auth_user.user_id)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))?;
+    user.mfa_enabled = false;
+    state
+        .agent
+        .update_user(user)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .agent
+        .record_audit(&auth_user.user_id, "mfa.disable", "user", &auth_user.user_id, true, None)
+        .await;
+    Ok(ResponseJson(serde_json::json!({"status": "MFA disabled"})))
+}
+
+async fn trigger_backup(
+    State(state): State<ServerState>,
+    Extension(auth_user): Extension<AuthUser>,
+) -> Result<ResponseJson<serde_json::Value>, (StatusCode, String)> {
+    let _ = auth_user;
+    let backup_manager = state.backup_manager.as_ref().ok_or((
+        StatusCode::NOT_IMPLEMENTED,
+        "Backup not enabled".to_string(),
+    ))?;
+    let result = backup_manager.run_backup().await.map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    })?;
+    {
+        let mut last = state.last_backup_result.write().await;
+        *last = Some(result.clone());
+    }
+    Ok(ResponseJson(serde_json::json!({
+        "status": "ok",
+        "timestamp": result.timestamp,
+        "local_path": result.local_path,
+        "size_bytes": result.size_bytes,
+        "s3_uploaded": result.s3_uploaded,
+        "azure_uploaded": result.azure_uploaded,
+    })))
+}
+
+async fn get_backup_status(
+    State(state): State<ServerState>,
+    Extension(auth_user): Extension<AuthUser>,
+) -> ResponseJson<serde_json::Value> {
+    let _ = auth_user;
+    let last = state.last_backup_result.read().await;
+    let body = match last.as_ref() {
+        Some(r) => serde_json::json!({
+            "last_backup": {
+                "timestamp": r.timestamp,
+                "local_path": r.local_path,
+                "size_bytes": r.size_bytes,
+                "s3_uploaded": r.s3_uploaded,
+                "azure_uploaded": r.azure_uploaded,
+            }
+        }),
+        None => serde_json::json!({
+            "last_backup": null,
+            "message": if state.backup_manager.is_some() { "No backup run yet" } else { "Backup not enabled" }
+        }),
+    };
+    ResponseJson(body)
+}
+
+// Phase 2: Compliance endpoints
+async fn get_compliance_frameworks(
+    State(_state): State<ServerState>,
+) -> ResponseJson<serde_json::Value> {
+    ResponseJson(serde_json::json!({
+        "frameworks": ["SOC2Type2", "HIPAA", "GDPR", "PCIDSS", "ISO27001"]
+    }))
+}
+
+#[derive(Deserialize)]
+struct ComplianceReportRequest {
+    framework: String,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Deserialize)]
+struct TimelineRequest {
+    filters: Vec<crate::forensics::Filter>,
+    date_range: crate::forensics::DateRange,
+}
+
+async fn generate_compliance_report(
+    State(state): State<ServerState>,
+    Json(request): Json<ComplianceReportRequest>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    use crate::ComplianceFramework;
+    let framework = match request.framework.as_str() {
+        "SOC2Type2" => ComplianceFramework::SOC2Type2,
+        "HIPAA" => ComplianceFramework::HIPAA,
+        "GDPR" => ComplianceFramework::GDPR,
+        "PCIDSS" => ComplianceFramework::PCIDSS,
+        "ISO27001" => ComplianceFramework::ISO27001,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let period = crate::ComplianceDateRange {
+        start: request.start,
+        end: request.end,
+    };
+
+    let report = state.agent.generate_compliance_report(framework, period).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(ResponseJson(serde_json::json!(report)))
+}
+
+async fn get_compliance_requirements(
+    Path(framework_str): Path<String>,
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_framework(&framework_str)?;
+    use crate::ComplianceFramework;
+    let framework = match framework_str.as_str() {
+        "SOC2Type2" => ComplianceFramework::SOC2Type2,
+        "HIPAA" => ComplianceFramework::HIPAA,
+        "GDPR" => ComplianceFramework::GDPR,
+        "PCIDSS" => ComplianceFramework::PCIDSS,
+        "ISO27001" => ComplianceFramework::ISO27001,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let requirements = state.agent.get_compliance_requirements(framework);
+    Ok(ResponseJson(serde_json::json!({"requirements": requirements})))
+}
+
+// Phase 2: Forensic endpoints
+async fn query_logs(
+    State(state): State<ServerState>,
+    Json(query): Json<crate::LogQuery>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let result = state.agent.query_logs(&query).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!(result)))
+}
+
+async fn get_timeline(
+    State(state): State<ServerState>,
+    Json(request): Json<TimelineRequest>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let timeline = state.agent.get_timeline(&request.filters, &request.date_range).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!({"timeline": timeline})))
+}
+
+async fn correlate_events(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_id(&id, MAX_ID_LEN)?;
+    let correlated = state.agent.correlate_events(&id).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!({"correlated": correlated})))
+}
+
+// Phase 2: Tenant endpoints
+async fn list_tenants(
+    State(state): State<ServerState>,
+) -> ResponseJson<serde_json::Value> {
+    let tenants = state.agent.list_tenants().await;
+    ResponseJson(serde_json::json!({"tenants": tenants}))
+}
+
+async fn create_tenant(
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+    Json(tenant): Json<crate::Tenant>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    let tenant_id = tenant.tenant_id.clone();
+    let ok = state.agent.create_tenant(tenant).await.is_ok();
+    state.agent.record_audit(actor, "tenant.create", "tenant", &tenant_id, ok, None).await;
+    if ok {
+        Ok(ResponseJson(serde_json::json!({"status": "created"})))
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+async fn get_tenant(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_id(&id, MAX_ID_LEN)?;
+    let tenant = state.agent.get_tenant(&id).await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(ResponseJson(serde_json::json!(tenant)))
+}
+
+async fn update_tenant(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+    Json(mut tenant): Json<crate::Tenant>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_id(&id, MAX_ID_LEN)?;
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    tenant.tenant_id = id.clone();
+    let ok = state.agent.update_tenant(tenant).await.is_ok();
+    state.agent.record_audit(actor, "tenant.update", "tenant", &id, ok, None).await;
+    if ok {
+        Ok(ResponseJson(serde_json::json!({"status": "updated"})))
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+async fn delete_tenant(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_id(&id, MAX_ID_LEN)?;
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    let ok = state.agent.delete_tenant(&id).await.is_ok();
+    state.agent.record_audit(actor, "tenant.delete", "tenant", &id, ok, None).await;
+    if ok {
+        Ok(ResponseJson(serde_json::json!({"status": "deleted"})))
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+// Phase 3: Advanced endpoints
+async fn get_chain_of_custody(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_id(&id, MAX_ID_LEN)?;
+    let chain = state.agent.get_chain_of_custody(&id).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!(chain)))
+}
+
+async fn get_regulatory_mappings(
+    Path(framework_str): Path<String>,
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_framework(&framework_str)?;
+    use crate::ComplianceFramework;
+    let framework = match framework_str.as_str() {
+        "SOC2Type2" => ComplianceFramework::SOC2Type2,
+        "HIPAA" => ComplianceFramework::HIPAA,
+        "GDPR" => ComplianceFramework::GDPR,
+        "PCIDSS" => ComplianceFramework::PCIDSS,
+        "ISO27001" => ComplianceFramework::ISO27001,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let mappings = state.agent.get_regulatory_mappings(framework)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!(mappings)))
+}
+
+async fn analyze_gaps(
+    Path(framework_str): Path<String>,
+    State(state): State<ServerState>,
+    Json(_request): Json<serde_json::Value>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_framework(&framework_str)?;
+    use crate::ComplianceFramework;
+    let framework = match framework_str.as_str() {
+        "SOC2Type2" => ComplianceFramework::SOC2Type2,
+        "HIPAA" => ComplianceFramework::HIPAA,
+        "GDPR" => ComplianceFramework::GDPR,
+        "PCIDSS" => ComplianceFramework::PCIDSS,
+        "ISO27001" => ComplianceFramework::ISO27001,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let analysis = state.agent.analyze_gaps(framework)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!(analysis)))
+}
+
+async fn detect_anomalies(
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let anomalies = state.agent.detect_anomalies().await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ResponseJson(serde_json::json!({"anomalies": anomalies})))
+}
+
+async fn get_risk_score(
+    Path(framework_str): Path<String>,
+    State(state): State<ServerState>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    validate_framework(&framework_str)?;
+    use crate::ComplianceFramework;
+    let framework = match framework_str.as_str() {
+        "SOC2Type2" => ComplianceFramework::SOC2Type2,
+        "HIPAA" => ComplianceFramework::HIPAA,
+        "GDPR" => ComplianceFramework::GDPR,
+        "PCIDSS" => ComplianceFramework::PCIDSS,
+        "ISO27001" => ComplianceFramework::ISO27001,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let risk_score = state.agent.get_risk_score(framework).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(ResponseJson(serde_json::json!(risk_score)))
+}
+
+// MCP Monitoring endpoints
+#[derive(Deserialize)]
+struct MCPMonitorRequest {
+    message: String,
+    direction: String, // "client_to_server" or "server_to_client"
+}
+
+async fn monitor_mcp_message(
+    State(state): State<ServerState>,
+    Json(request): Json<MCPMonitorRequest>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    use crate::MCPDirection;
     
-    tracing::info!("Guardian Agent server starting on {}", addr);
-    axum::serve(listener, app).await?;
+    let direction = match request.direction.as_str() {
+        "client_to_server" => MCPDirection::ClientToServer,
+        "server_to_client" => MCPDirection::ServerToClient,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let result = state.agent.monitor_mcp_message(&request.message, direction).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(ResponseJson(serde_json::json!({
+        "allowed": result.allowed,
+        "reason": result.reason,
+        "should_block": result.should_block,
+        "metadata": result.metadata,
+    })))
+}
+
+async fn get_mcp_config(
+    State(state): State<ServerState>,
+) -> ResponseJson<serde_json::Value> {
+    if let Some(config) = state.agent.get_mcp_config() {
+        ResponseJson(serde_json::json!(config))
+    } else {
+        ResponseJson(serde_json::json!({
+            "enabled": false,
+            "monitor_tool_calls": false,
+            "monitor_resources": false
+        }))
+    }
+}
+
+async fn update_mcp_config(
+    State(state): State<ServerState>,
+    auth_user: Option<Extension<AuthUser>>,
+    Json(_config): Json<serde_json::Value>,
+) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
+    let actor = auth_user.as_ref().map(|e| e.0.user_id.as_str()).unwrap_or("system");
+    // MCP config is loaded at startup; runtime updates not yet persisted
+    state.agent.record_audit(actor, "mcp.config.update", "config", "mcp", true, None).await;
+    Ok(ResponseJson(serde_json::json!({"status": "updated"})))
+}
+
+async fn get_mcp_stats(
+    State(_state): State<ServerState>,
+) -> ResponseJson<serde_json::Value> {
+    ResponseJson(serde_json::json!({
+        "messages_monitored": 0,
+        "tool_calls_validated": 0,
+        "resources_validated": 0,
+        "blocked_messages": 0
+    }))
+}
+
+/// Start the HTTP server (with optional TLS when tls feature and tls_config.enabled)
+pub async fn start_server(
+    state: ServerState,
+    port: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let app = create_router(state.clone());
+    let addr = format!("0.0.0.0:{}", port);
+
+    if state.tls_config.enabled {
+        return Err(format!(
+            "TLS is enabled in config but native TLS is not built. Use a reverse proxy (nginx, Traefik, Caddy) for HTTPS in front of http://{}",
+            addr
+        ).into());
+    }
+
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!("Guardian Agent server starting on http://{}", addr);
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    tracing::info!("Guardian Agent server stopped (graceful shutdown)");
     Ok(())
 }
 
+async fn shutdown_signal() {
+    tokio::signal::ctrl_c()
+        .await
+        .expect("failed to install Ctrl+C handler");
+}

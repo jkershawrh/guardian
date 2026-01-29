@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to Guardian Agent are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for the public API and config where possible. The `0.x` series may introduce breaking changes in config or API; we will note them here.
+
+## [Unreleased]
+
+- Per-route RBAC enforcement (planned)
+- Durable audit log option (planned)
+- HTTP-level load test in CI (planned)
+
+## [0.2.0] - 2025-01-28
+
+### Added
+
+- **MFA (TOTP):** TOTP-based multi-factor authentication; `/auth/mfa/setup`, `/auth/mfa/verify`, `/auth/mfa/disable`; auth middleware requires `X-MFA-Code` when user has MFA enabled.
+- **Backup:** Scheduled backups (cron); local backup directory; `POST /admin/backup`, `GET /admin/backup/status`; S3/Azure stubbed for future use.
+- **Audit logging:** In-memory audit log for admin operations; `GET /admin/audit` with filters.
+- **Account lockout:** Configurable lockout after N failed auth attempts; lockout duration in minutes.
+- **Session management:** Optional per-user sessions with TTL and max concurrent sessions.
+- **Structured logging:** Configurable log level and JSON format (tracing).
+- **Input validation:** Path sanitization, ID validation, framework allowlist, request size limit.
+- **Security headers:** HSTS, CSP, X-Frame-Options, X-Content-Type-Options, X-XSS-Protection.
+- **Error sanitization:** Client-facing errors generic unless `GUARDIAN_DEBUG` is set.
+- **CORS:** Configurable allowed origins; empty = same-origin only.
+- **Health probes:** `/health/live`, `/health/ready` for Kubernetes-style probes.
+- **Graceful shutdown:** Server shuts down on SIGINT (Ctrl+C).
+- **Secrets from env:** Signing key and JWT secret from environment (e.g. `GUARDIAN_SIGNING_KEY`, `GUARDIAN_JWT_SECRET`).
+- **Retention:** Legal hold list, last-run stats, API for holds and stats.
+- **RBAC:** User CRUD, access log; agent methods for user management.
+- **Compliance:** Requirements by framework; forensics/analytics/regulatory/chain-of-custody APIs (implementations stubbed or partial).
+- **Documentation:** Full system analysis, open source & production readiness, next steps, performance impact.
+
+### Changed
+
+- Server binary name: `guardian-server` (from `guardian`).
+- Auth config: added lockout, session, and MFA issuer options.
+- Config: added `backup`, `audit`, `logging` sections.
+
+### Fixed
+
+- Error sanitization applied in server handlers.
+- CORS uses configurable origins instead of permissive default.
+
+### Security
+
+- Account lockout reduces brute-force risk.
+- MFA adds second factor for authenticated users.
+- Security headers and error sanitization reduce information leakage.
+
+## [0.1.0] - Initial release
+
+- Policy validation (OPA integration).
+- Immutable logging with cryptographic signatures.
+- Capability gates (JWT).
+- Retention, PII detection, encryption at rest, RBAC, compliance reporting.
+- HTTP server (Axum), authentication (JWT/API key), rate limiting.
+- Docker, Helm, examples.
+
+[Unreleased]: https://github.com/yourusername/GuardianAgent/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/yourusername/GuardianAgent/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/yourusername/GuardianAgent/releases/tag/v0.1.0

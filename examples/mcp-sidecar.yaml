@@ -1,0 +1,156 @@
+# Kubernetes sidecar deployment for MCP monitoring
+# Guardian Agent monitors MCP communications between agents
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: guardian-mcp-config
+  namespace: mcp-agents
+data:
+  guardian.yaml: |
+    # Core configuration
+    log_path: "/var/lib/guardian/log.jsonl"
+    policies:
+      - "monitor all MCP tool calls"
+      - "block unauthorized resource access"
+    
+    # MCP Monitoring configuration
+    mcp:
+      enabled: true
+      monitor_tool_calls: true
+      monitor_resources: true
+      monitor_prompts: true
+      validate_tool_calls: true
+      validate_resources: true
+      block_unauthorized_tools: true  # Block in production
+      block_unauthorized_resources: true
+      # Block dangerous tool patterns
+      blocked_tool_patterns:
+        - "^.*delete.*$"
+        - "^.*exec.*$"
+        - "^.*eval.*$"
+        - "^.*system.*$"
+      # Block sensitive resource patterns
+      blocked_resource_patterns:
+        - "^file:///etc/.*$"
+        - "^file:///root/.*$"
+        - "^file://.*/\.(env|key|pem|secret)$"
+        - "^file://.*passwords?.*$"
+      # Allowed patterns (whitelist mode)
+      allowed_tool_patterns:
+        - "^read_file$"
+        - "^search_web$"
+        - "^calculate$"
+      allowed_resource_patterns:
+        - "^file:///tmp/.*$"
+        - "^file:///var/data/.*$"
+        - "^https://.*$"
+    
+    # Compliance features
+    retention:
+      enabled: true
+      default_policy:
+        retention_days: 365  # Keep MCP audit logs for 1 year
+    pii:
+      enabled: true
+      default_method: "Hash"
+    encryption:
+      enabled: true
+    rbac:
+      enabled: true
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-agent-with-guardian
+  namespace: mcp-agents
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mcp-agent
+  template:
+    metadata:
+      labels:
+        app: mcp-agent
+    spec:
+      containers:
+      # Your MCP-enabled AI agent
+      - name: mcp-agent
+        image: your-mcp-agent:latest
+        ports:
+        - containerPort: 8000
+          name: mcp-server
+        env:
+        - name: MCP_SERVER_URL
+          value: "http://localhost:8081"  # Guardian acts as proxy/monitor
+        # MCP agent configuration...
+      
+      # Guardian Agent sidecar for MCP monitoring
+      - name: guardian
+        image: guardian:latest
+        ports:
+        - containerPort: 8081
+          name: http
+        - containerPort: 8001
+          name: mcp-proxy
+        env:
+        - name: GUARDIAN_CONFIG
+          value: "/app/guardian.yaml"
+        - name: PORT
+          value: "8081"
+        - name: MCP_MODE
+          value: "proxy"  # Guardian acts as MCP proxy/monitor
+        volumeMounts:
+        - name: config
+          mountPath: /app/guardian.yaml
+          subPath: guardian.yaml
+          readOnly: true
+        - name: logs
+          mountPath: /var/lib/guardian
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8081
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8081
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: config
+        configMap:
+          name: guardian-mcp-config
+      - name: logs
+        persistentVolumeClaim:
+          claimName: guardian-logs
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardian-mcp-monitor
+  namespace: mcp-agents
+spec:
+  selector:
+    app: mcp-agent
+  ports:
+  - port: 8081
+    targetPort: 8081
+    name: http
+  - port: 8001
+    targetPort: 8001
+    name: mcp-proxy
+  type: ClusterIP
+

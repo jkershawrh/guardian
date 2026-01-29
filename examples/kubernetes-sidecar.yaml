@@ -1,0 +1,334 @@
+# Kubernetes sidecar deployment with full compliance features
+# Guardian Agent as sidecar with retention, PII, encryption, RBAC, etc.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: guardian-agent
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: guardian-config
+  namespace: guardian-agent
+data:
+  guardian.yaml: |
+    # Policy rules
+    policies:
+      - "no external http post except approved domains"
+      - "mask pii fields before log write"
+      - "require human review for model retrain"
+    
+    policy_paths:
+      - "/app/policies/base.rego"
+    
+    # Log configuration
+    log_path: "/var/lib/guardian/log.jsonl"
+    
+    # Phase 1: Retention configuration
+    retention:
+      enabled: true
+      default_policy:
+        retention_days: 90
+        archive_after_days: 30
+        archive_location: "s3://guardian-logs/archive"
+        deletion_enabled: true
+        legal_hold_override: true
+      cron_schedule: "0 2 * * *"  # Daily at 2am
+    
+    # Phase 1: PII detection configuration
+    pii:
+      enabled: true
+      default_method: "Hash"
+      per_type_methods:
+        SSN: "Mask"
+        Email: "Hash"
+        CreditCard: "Mask"
+        PhoneNumber: "Mask"
+        IPAddress: "Hash"
+      whitelist: []
+      blacklist: []
+    
+    # Phase 1: Encryption configuration
+    encryption:
+      enabled: true
+      algorithm: "Aes256Gcm"
+      key_source:
+        AWSKMS:
+          key_id: "arn:aws:kms:us-east-1:123456789012:key/abc123"
+          region: "us-east-1"
+      key_rotation_days: 90
+      encrypt_archived: true
+      encrypt_rotated: true
+    
+    # Phase 1: RBAC configuration
+    rbac:
+      enabled: true
+      audit_access: true
+      users:
+        admin:
+          user_id: "admin"
+          roles: ["Admin"]
+          permissions: []
+          mfa_enabled: true
+          metadata: {}
+        auditor:
+          user_id: "auditor"
+          roles: ["Auditor"]
+          permissions: []
+          mfa_enabled: false
+          metadata: {}
+      role_permissions:
+        Admin:
+          - "ReadLogs"
+          - "ReadLogsFiltered"
+          - "WriteLogs"
+          - "DeleteLogs"
+          - "ExportLogs"
+          - "ManagePolicies"
+          - "ManageRetention"
+          - "ManageEncryption"
+          - "ManageRBAC"
+        Auditor:
+          - "ReadLogs"
+          - "ReadLogsFiltered"
+          - "ExportLogs"
+        Compliance:
+          - "ReadLogsFiltered"
+          - "ExportLogs"
+        Operator:
+          - "ReadLogsFiltered"
+        Viewer:
+          - "ReadLogsFiltered"
+    
+    # Cache configuration
+    cache:
+      enabled: true
+      ttl_seconds: 300
+      max_size: 1000
+    
+    # Rate limiting
+    rate_limiting:
+      enabled: true
+      default_capacity: 1000
+      default_refill_rate: 100.0
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: guardian-policies
+  namespace: guardian-agent
+data:
+  base.rego: |
+    package guardian
+    
+    default allow = false
+    
+    # Allow file writes to /tmp
+    allow {
+        input.action.type == "file_write"
+        input.action.resource = startswith("/tmp/")
+    }
+    
+    # Deny writes to system directories
+    deny {
+        input.action.type == "file_write"
+        input.action.resource = startswith("/etc/")
+    }
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: guardian-secrets
+  namespace: guardian-agent
+type: Opaque
+stringData:
+  # Signing key (auto-generated if not provided)
+  signing_key: ""
+  # Encryption key path for local key source
+  encryption_key_path: "/var/lib/guardian/keys/encryption_key"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: guardian-logs
+  namespace: guardian-agent
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: standard
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guardian-agent
+  namespace: guardian-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: guardian
+  template:
+    metadata:
+      labels:
+        app: guardian
+    spec:
+      serviceAccountName: guardian-sa
+      containers:
+      # Your application container
+      - name: app
+        image: your-app:latest
+        ports:
+        - containerPort: 8080
+        env:
+        - name: GUARDIAN_URL
+          value: "http://localhost:8081"
+      
+      # Guardian Agent sidecar
+      - name: guardian
+        image: guardian:latest
+        ports:
+        - containerPort: 8081
+          name: http
+        env:
+        - name: GUARDIAN_CONFIG
+          value: "/app/guardian.yaml"
+        - name: PORT
+          value: "8081"
+        - name: AWS_REGION
+          value: "us-east-1"
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: aws-credentials
+              key: access-key-id
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: aws-credentials
+              key: secret-access-key
+        volumeMounts:
+        - name: config
+          mountPath: /app/guardian.yaml
+          subPath: guardian.yaml
+          readOnly: true
+        - name: policies
+          mountPath: /app/policies
+          readOnly: true
+        - name: logs
+          mountPath: /var/lib/guardian
+        - name: keys
+          mountPath: /var/lib/guardian/keys
+          readOnly: false
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8081
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8081
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: config
+        configMap:
+          name: guardian-config
+      - name: policies
+        configMap:
+          name: guardian-policies
+      - name: logs
+        persistentVolumeClaim:
+          claimName: guardian-logs
+      - name: keys
+        secret:
+          secretName: guardian-secrets
+          defaultMode: 0600
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardian-agent
+  namespace: guardian-agent
+spec:
+  selector:
+    app: guardian
+  ports:
+  - port: 8081
+    targetPort: 8081
+    name: http
+  type: ClusterIP
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: guardian-sa
+  namespace: guardian-agent
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: guardian-role
+  namespace: guardian-agent
+rules:
+- apiGroups: [""]
+  resources: ["configmaps", "secrets"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: guardian-rolebinding
+  namespace: guardian-agent
+subjects:
+- kind: ServiceAccount
+  name: guardian-sa
+  namespace: guardian-agent
+roleRef:
+  kind: Role
+  name: guardian-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: guardian-network-policy
+  namespace: guardian-agent
+spec:
+  podSelector:
+    matchLabels:
+      app: guardian
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: guardian
+    ports:
+    - protocol: TCP
+      port: 8081
+  egress:
+  - to:
+    - podSelector: {}
+    ports:
+    - protocol: TCP
+      port: 8081
+  - to: []  # Allow external for OPA, KMS, etc.
+    ports:
+    - protocol: TCP
+      port: 443
+

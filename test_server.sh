@@ -7,7 +7,7 @@ echo "Testing Guardian Agent (Rust)..."
 
 # Start server in background
 echo "Starting server..."
-./target/release/guardian &
+./target/release/guardian-server &
 SERVER_PID=$!
 
 # Wait for server to start

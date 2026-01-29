@@ -33,7 +33,30 @@ pub struct ImmutableLogger {
 }
 
 impl ImmutableLogger {
-    /// Create a new immutable logger
+    /// Create a new immutable logger with an explicit signing key (e.g. from env or secrets manager).
+    pub async fn new_with_key(
+        log_path: impl AsRef<Path>,
+        signing_key: [u8; 32],
+        rotate_size_mb: u64,
+    ) -> GuardianResult<Self> {
+        let log_path = log_path.as_ref().to_path_buf();
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let writer = BufWriter::new(file);
+        Ok(Self {
+            log_path,
+            signing_key: Arc::new(signing_key),
+            file: Arc::new(Mutex::new(writer)),
+            rotate_size_mb,
+        })
+    }
+
+    /// Create a new immutable logger (loads or generates key from path, or generates in-memory).
     pub async fn new(
         log_path: impl AsRef<Path>,
         signing_key_path: Option<impl AsRef<Path>>,
@@ -110,8 +133,8 @@ impl ImmutableLogger {
         Ok(key)
     }
 
-    /// Sign a log entry
-    fn sign_entry(&self, entry: &LogEntry) -> GuardianResult<String> {
+    /// Sign a log entry (public for encryption path: sign then encrypt).
+    pub fn sign_entry(&self, entry: &LogEntry) -> GuardianResult<String> {
         // Create entry without signature for signing
         let mut entry_for_signing = entry.clone();
         entry_for_signing.signature = String::new();
@@ -158,6 +181,15 @@ impl ImmutableLogger {
         // Note: File handle will be synced when dropped, but we can't easily do async sync here
         // The flush() above is sufficient for most use cases
 
+        Ok(())
+    }
+
+    /// Write an encrypted log line (opaque JSON of EncryptedLogEntry). Used when encryption at rest is enabled.
+    pub async fn log_encrypted_line(&self, line: &str) -> GuardianResult<()> {
+        self.rotate_if_needed().await?;
+        let mut file = self.file.lock().await;
+        writeln!(file, "{}", line)?;
+        file.flush()?;
         Ok(())
     }
 

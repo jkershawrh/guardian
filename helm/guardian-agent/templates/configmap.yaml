@@ -1,0 +1,126 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "guardian-agent.fullname" . }}-config
+  labels:
+    {{- include "guardian-agent.labels" . | nindent 4 }}
+data:
+  guardian.yaml: |
+    # Policy rules
+    policies:
+    {{- range .Values.config.policies }}
+      - {{ . | quote }}
+    {{- end }}
+    
+    policy_paths:
+    {{- range .Values.config.policyPaths }}
+      - {{ . | quote }}
+    {{- end }}
+    
+    {{- if .Values.config.opaUrl }}
+    opa_url: {{ .Values.config.opaUrl | quote }}
+    {{- end }}
+    
+    # Log configuration
+    log_path: {{ .Values.config.logging.logPath | quote }}
+    
+    # LLM Reasoner
+    {{- if .Values.config.reasoner.enabled }}
+    reasoner:
+      model: {{ .Values.config.reasoner.model | quote }}
+      temperature: {{ .Values.config.reasoner.temperature }}
+      max_tokens: {{ .Values.config.reasoner.maxTokens }}
+      base_url: {{ .Values.config.reasoner.baseUrl | quote }}
+    {{- end }}
+    
+    # Capabilities
+    capabilities:
+      ttl_seconds: {{ .Values.config.capabilities.ttlSeconds }}
+      algorithm: {{ .Values.config.capabilities.algorithm | quote }}
+    
+    # Cache
+    cache:
+      enable: {{ .Values.config.cache.enable }}
+      ttl_seconds: {{ .Values.config.cache.ttlSeconds }}
+      max_size: {{ .Values.config.cache.maxSize }}
+    
+    # Hot reload
+    enable_hot_reload: {{ .Values.config.enableHotReload }}
+    
+    # Rate limiting
+    enable_rate_limiting: {{ .Values.config.enableRateLimiting }}
+    {{- if .Values.config.rateLimits }}
+    rate_limits:
+      {{- toYaml .Values.config.rateLimits | nindent 6 }}
+    {{- end }}
+    
+    # Phase 1: Retention
+    retention:
+      enabled: {{ .Values.config.retention.enabled }}
+      default_policy:
+        retention_days: {{ .Values.config.retention.defaultPolicy.retentionDays }}
+        archive_after_days: {{ .Values.config.retention.defaultPolicy.archiveAfterDays }}
+        {{- if .Values.config.retention.defaultPolicy.archiveLocation }}
+        archive_location: {{ .Values.config.retention.defaultPolicy.archiveLocation | quote }}
+        {{- end }}
+        deletion_enabled: {{ .Values.config.retention.defaultPolicy.deletionEnabled }}
+        legal_hold_override: {{ .Values.config.retention.defaultPolicy.legalHoldOverride }}
+      cron_schedule: {{ .Values.config.retention.cronSchedule | quote }}
+    
+    # Phase 1: PII Detection
+    pii:
+      enabled: {{ .Values.config.pii.enabled }}
+      default_method: {{ .Values.config.pii.defaultMethod | quote }}
+      per_type_methods:
+        {{- toYaml .Values.config.pii.perTypeMethods | nindent 8 }}
+      whitelist: []
+      blacklist: []
+    
+    # Phase 1: Encryption
+    encryption:
+      enabled: {{ .Values.config.encryption.enabled }}
+      algorithm: {{ .Values.config.encryption.algorithm | quote }}
+      key_source:
+        {{- if eq .Values.config.encryption.keySource.type "Local" }}
+        Local:
+          path: {{ .Values.config.encryption.keySource.path | quote }}
+        {{- end }}
+      key_rotation_days: {{ .Values.config.encryption.keyRotationDays }}
+      encrypt_archived: {{ .Values.config.encryption.encryptArchived }}
+      encrypt_rotated: {{ .Values.config.encryption.encryptRotated }}
+    
+    # Phase 1: RBAC
+    rbac:
+      enabled: {{ .Values.config.rbac.enabled }}
+      audit_access: {{ .Values.config.rbac.auditAccess }}
+      users: {}
+      role_permissions:
+        {{- toYaml .Values.config.rbac.rolePermissions | nindent 8 }}
+    
+    # MCP Monitoring
+    mcp:
+      enabled: {{ .Values.config.mcp.enabled }}
+      monitor_tool_calls: {{ .Values.config.mcp.monitorToolCalls }}
+      monitor_resources: {{ .Values.config.mcp.monitorResources }}
+      monitor_prompts: {{ .Values.config.mcp.monitorPrompts }}
+      validate_tool_calls: {{ .Values.config.mcp.validateToolCalls }}
+      validate_resources: {{ .Values.config.mcp.validateResources }}
+      block_unauthorized_tools: {{ .Values.config.mcp.blockUnauthorizedTools }}
+      block_unauthorized_resources: {{ .Values.config.mcp.blockUnauthorizedResources }}
+      allowed_tool_patterns:
+        {{- range .Values.config.mcp.allowedToolPatterns }}
+        - {{ . | quote }}
+        {{- end }}
+      blocked_tool_patterns:
+        {{- range .Values.config.mcp.blockedToolPatterns }}
+        - {{ . | quote }}
+        {{- end }}
+      allowed_resource_patterns:
+        {{- range .Values.config.mcp.allowedResourcePatterns }}
+        - {{ . | quote }}
+        {{- end }}
+      blocked_resource_patterns:
+        {{- range .Values.config.mcp.blockedResourcePatterns }}
+        - {{ . | quote }}
+        {{- end }}
+

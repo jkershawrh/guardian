@@ -28,6 +28,7 @@ capabilities:
 logging:
   log_path: "/var/lib/guardian/log.jsonl"
   # signing_key_path: auto-generated if not provided
+  # signing_key_env: "GUARDIAN_SIGNING_KEY"  # Prefer env (hex/base64 32 bytes) in production
   rotate_size_mb: 100
 
 # Optional: Audit collector URL for remote logging
@@ -59,3 +60,118 @@ rate_limits:
   "user:default":
     capacity: 1000
     refill_rate: 100
+
+# Phase 1: Retention configuration
+retention:
+  enabled: false
+  default_policy:
+    retention_days: 90
+    archive_after_days: 30
+    archive_location: null  # Set to "s3://bucket/archive" for S3
+    deletion_enabled: true
+    legal_hold_override: true
+  cron_schedule: "0 2 * * *"  # Daily at 2am
+
+# Phase 1: PII detection configuration
+pii:
+  enabled: false
+  default_method: "Hash"
+  per_type_methods:
+    SSN: "Mask"
+    Email: "Hash"
+    CreditCard: "Mask"
+    PhoneNumber: "Mask"
+    IPAddress: "Hash"
+  whitelist: []
+  blacklist: []
+
+# Phase 1: Encryption configuration
+encryption:
+  enabled: false
+  algorithm: "Aes256Gcm"
+  key_source:
+    Local:
+      path: "/var/lib/guardian/keys/encryption_key"
+  key_rotation_days: 90
+  encrypt_archived: true
+  encrypt_rotated: true
+
+# Phase 1: RBAC configuration
+rbac:
+  enabled: false
+  audit_access: true
+  users: {}
+  role_permissions:
+    Admin:
+      - "ReadLogs"
+      - "ReadLogsFiltered"
+      - "WriteLogs"
+      - "DeleteLogs"
+      - "ExportLogs"
+      - "ManagePolicies"
+      - "ManageRetention"
+      - "ManageEncryption"
+      - "ManageRBAC"
+    Auditor:
+      - "ReadLogs"
+      - "ReadLogsFiltered"
+      - "ExportLogs"
+    Compliance:
+      - "ReadLogsFiltered"
+      - "ExportLogs"
+    Operator:
+      - "ReadLogsFiltered"
+    Viewer:
+      - "ReadLogsFiltered"
+
+# API authentication (when enabled, all endpoints except public_paths require JWT or API key)
+auth:
+  enabled: false
+  # JWT secret for validating Bearer tokens (use env GUARDIAN_JWT_SECRET in production)
+  jwt_secret: null
+  # Static API keys: key -> user_id for service-to-service auth
+  api_keys: {}
+  # Paths that do not require authentication
+  public_paths:
+    - "/health"
+    - "/health/live"
+    - "/health/ready"
+
+# TLS (HTTPS): when enabled, use a reverse proxy (nginx, Traefik) for TLS termination
+tls:
+  enabled: false
+  cert_path: "/etc/guardian/tls/cert.pem"
+  key_path: "/etc/guardian/tls/key.pem"
+  # Optional: client CA for mTLS
+  client_ca_path: null
+  min_version: "1.2"
+
+# CORS: allowed origins (empty = same-origin only). Replace permissive in production.
+cors:
+  allowed_origins: []
+  allow_credentials: false
+
+# MCP Monitoring configuration
+mcp:
+  enabled: true
+  monitor_tool_calls: true
+  monitor_resources: true
+  monitor_prompts: true
+  validate_tool_calls: true
+  validate_resources: true
+  block_unauthorized_tools: false  # Log but don't block by default
+  block_unauthorized_resources: false
+  # Allowed tool patterns (regex)
+  allowed_tool_patterns: []
+  # Blocked tool patterns (regex)
+  blocked_tool_patterns:
+    - "^.*delete.*$"
+    - "^.*exec.*$"
+    - "^.*eval.*$"
+  # Allowed resource patterns (regex)
+  allowed_resource_patterns: []
+  # Blocked resource patterns (regex)
+  blocked_resource_patterns:
+    - "^file:///etc/.*$"
+    - "^file:///root/.*$"
+    - "^file://.*/\.(env|key|pem)$"

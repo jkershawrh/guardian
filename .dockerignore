@@ -1,36 +1,52 @@
 # Git
 .git
 .gitignore
+.gitattributes
 
-# Python
-__pycache__
-*.pyc
-*.pyo
-*.pyd
-.Python
-venv/
-env/
-*.egg-info/
+# Documentation
+*.md
+docs/
+README.md
+
+# CI/CD
+.github/
 
 # IDE
 .vscode/
 .idea/
 *.swp
+*.swo
+*~
 
-# Logs
+# Rust
+target/
+Cargo.lock
+**/*.rs.bk
+
+# Tests
+tests/
+benches/
+
+# Examples
+examples/
+
+# Helm
+helm/
+
+# Build scripts
+build.sh
+build-cross.sh
+
+# Temporary files
+*.tmp
 *.log
-*.jsonl
+*.pid
 
-# Test
-.pytest_cache/
-.coverage
-htmlcov/
+# OS
+.DS_Store
+Thumbs.db
 
-# Documentation
-*.md
-!README.md
-
-# Docker
-docker-compose.yml
-Dockerfile
-
+# Project specific
+guardian.yaml
+policies/
+*.rego
