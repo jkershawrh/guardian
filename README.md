@@ -102,23 +102,23 @@ Guardian Agent is a **safety coprocessor** — a lightweight runtime that sits b
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/GuardianAgent.git
-cd GuardianAgent
+git clone https://github.com/srex-dev/Guardian-Agent.git
+cd Guardian-Agent
 
 # Build (takes ~1 minute first time)
 cargo build --release --features server
 
-# Binary is ready: target/release/guardian (or .exe on Windows)
+# Binary is ready: target/release/guardian-server (or guardian-server.exe on Windows)
 ```
 
 ### Run
 
 ```bash
 # Run the server
-./target/release/guardian
+./target/release/guardian-server
 
 # Or with configuration
-GUARDIAN_CONFIG=guardian.yaml PORT=8080 ./target/release/guardian
+GUARDIAN_CONFIG=guardian.yaml PORT=8080 ./target/release/guardian-server
 ```
 
 ### Test
@@ -814,7 +814,7 @@ cargo test
 
 ```bash
 # Start server
-./target/release/guardian &
+./target/release/guardian-server &
 
 # Test endpoints
 curl http://localhost:8080/health
@@ -840,7 +840,7 @@ wrk -t12 -c400 -d30s http://localhost:8080/health
 netstat -an | grep 8080
 
 # Check logs
-RUST_LOG=debug ./target/release/guardian
+RUST_LOG=debug ./target/release/guardian-server
 ```
 
 ### OPA Not Found
@@ -873,7 +873,7 @@ ls -la policies/
 cat guardian.yaml
 
 # Enable debug logging
-RUST_LOG=debug ./target/release/guardian
+RUST_LOG=debug ./target/release/guardian-server
 ```
 
 ## 📚 Advanced Usage
@@ -1181,7 +1181,7 @@ Logs are written in JSONL format with cryptographic signatures:
 1. **Port already in use**
    ```bash
    # Use different port
-   PORT=8081 ./target/release/guardian
+   PORT=8081 ./target/release/guardian-server
    ```
 
 2. **Policy not found**
@@ -1199,7 +1199,7 @@ Logs are written in JSONL format with cryptographic signatures:
 4. **Permission denied**
    ```bash
    # Check file permissions
-   chmod +x target/release/guardian
+   chmod +x target/release/guardian-server
    ```
 
 ## 🤝 Contributing
@@ -1219,9 +1219,9 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 ## 📞 Support
 
-- **Documentation**: This README
-- **Issues**: GitHub Issues
-- **Discussions**: GitHub Discussions
+- **Documentation**: This README and [docs/](docs/)
+- **Issues**: [GitHub Issues](https://github.com/srex-dev/Guardian-Agent/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/srex-dev/Guardian-Agent/discussions)
 
 ---
 
