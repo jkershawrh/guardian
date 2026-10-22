@@ -141,7 +141,7 @@ Guardian Agent is now a **complete, enterprise-grade safety coprocessor** with:
 5. ✅ **[COMPLIANCE_AND_GOVERNANCE_ANALYSIS.md](COMPLIANCE_AND_GOVERNANCE_ANALYSIS.md)** - Compliance analysis
 6. ✅ **[INTEGRATION_ANALYSIS.md](INTEGRATION_ANALYSIS.md)** - Integration patterns
 7. ✅ **[EPHEMERAL_NANOSERVICE_ANALYSIS.md](EPHEMERAL_NANOSERVICE_ANALYSIS.md)** - Serverless patterns
-8. ✅ **[docs/MCP_MONITORING.md](docs/MCP_MONITORING.md)** - MCP monitoring guide
+8. ✅ **[docs/MCP_MONITORING.md](MCP_MONITORING.md)** - MCP monitoring guide
 9. ✅ **[IMPLEMENTATION_SUMMARY.md](IMPLEMENTATION_SUMMARY.md)** - Implementation status
 10. ✅ **[IMPLEMENTATION_COMPLETE.md](IMPLEMENTATION_COMPLETE.md)** - Completion summary
 11. ✅ **[MCP_INTEGRATION_COMPLETE.md](MCP_INTEGRATION_COMPLETE.md)** - MCP integration summary

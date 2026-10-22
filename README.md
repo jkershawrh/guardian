@@ -914,7 +914,7 @@ curl -X POST http://localhost:8080/capability \
 
 ## 📚 Documentation
 
-- **[SIDECAR_INTEGRATION_GUIDE.md](SIDECAR_INTEGRATION_GUIDE.md)** - Complete guide for Kubernetes, Docker, and Systemd sidecar deployments
+- **[SIDECAR_INTEGRATION_GUIDE.md](docs/SIDECAR_INTEGRATION_GUIDE.md)** - Complete guide for Kubernetes, Docker, and Systemd sidecar deployments
 - **[COMPLIANCE_CONFIGURATION_GUIDE.md](COMPLIANCE_CONFIGURATION_GUIDE.md)** - Guide to configuring enterprise compliance features
 - **[COMPLIANCE_ROADMAP.md](COMPLIANCE_ROADMAP.md)** - Full implementation roadmap and todo list
 - **[COMPLIANCE_AND_GOVERNANCE_ANALYSIS.md](COMPLIANCE_AND_GOVERNANCE_ANALYSIS.md)** - Compliance framework analysis and gaps
