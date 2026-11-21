@@ -371,8 +371,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_encryption_decryption() {
+        // The default key source is /var/lib/guardian/keys/encryption_key,
+        // which a non-root test run cannot write. Pin the key inside a temp
+        // directory so the test exercises encryption, not file permissions.
+        let dir = tempfile::TempDir::new().unwrap();
         let config = EncryptionConfig {
             enabled: true,
+            key_source: KeySource::Local {
+                path: dir.path().join("encryption_key"),
+            },
             ..Default::default()
         };
 

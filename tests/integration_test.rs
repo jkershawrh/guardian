@@ -170,7 +170,7 @@ async fn test_mcp_monitoring_integration() {
         "id": "1",
         "method": "tools/call",
         "params": {
-            "tool": "file_write",
+            "name": "file_write",
             "arguments": {
                 "path": "/tmp/test.txt",
                 "content": "hello"

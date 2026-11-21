@@ -267,7 +267,10 @@ mod tests {
 
     #[test]
     fn test_ssn_detection() {
-        let config = PIIDetectorConfig::default();
+        let config = PIIDetectorConfig {
+            enabled: true,
+            ..PIIDetectorConfig::default()
+        };
         let detector = PIIDetector::new(config).unwrap();
 
         let mut value = serde_json::json!({
@@ -282,7 +285,10 @@ mod tests {
 
     #[test]
     fn test_email_detection() {
-        let config = PIIDetectorConfig::default();
+        let config = PIIDetectorConfig {
+            enabled: true,
+            ..PIIDetectorConfig::default()
+        };
         let detector = PIIDetector::new(config).unwrap();
 
         let mut value = serde_json::json!({

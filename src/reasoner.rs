@@ -162,31 +162,33 @@ Be strict. When in doubt, deny. Only allow if the action clearly complies with a
         // The LLM might wrap JSON in markdown code blocks or add extra text
         
         // First, try to find JSON in code blocks
+        // Fallback: the outermost object in the text, when the fence is
+        // unterminated or absent. Never slices backwards.
+        fn object_slice(text: &str) -> &str {
+            match (text.find('{'), text.rfind('}')) {
+                (Some(start), Some(end)) if start <= end => &text[start..=end],
+                _ => text,
+            }
+        }
+
         let json_str = if let Some(start) = response.find("```json") {
-            let end = response[start..].find("```");
-            if let Some(end_pos) = end {
-                &response[start + 7..start + end_pos]
-            } else {
-                response
+            // Search for the closing fence after the opening one. Searching
+            // from `start` finds the opening fence itself at offset 0, which
+            // makes the slice end before it begins.
+            let body = &response[start + 7..];
+            match body.find("```") {
+                Some(end_pos) => &body[..end_pos],
+                None => object_slice(body),
             }
         } else if let Some(start) = response.find("```") {
-            let end = response[start + 3..].find("```");
-            if let Some(end_pos) = end {
-                &response[start + 3..start + 3 + end_pos]
-            } else {
-                response
+            let body = &response[start + 3..];
+            match body.find("```") {
+                Some(end_pos) => &body[..end_pos],
+                None => object_slice(body),
             }
         } else {
             // Try to find JSON object directly
-            if let Some(start) = response.find('{') {
-                if let Some(end) = response.rfind('}') {
-                    &response[start..=end]
-                } else {
-                    response
-                }
-            } else {
-                response
-            }
+            object_slice(response)
         };
 
         // Try to parse as JSON
@@ -255,6 +257,28 @@ mod tests {
         assert!(result.allowed);
         assert_eq!(result.reason, "Action is compliant");
         assert_eq!(result.confidence, 0.8);
+    }
+
+    /// The fence at offset zero is the shape that panicked: searching for the
+    /// closing fence from the opening one finds the opening one again.
+    #[test]
+    fn test_parse_response_fence_at_start_of_response() {
+        let reasoner = LLMReasoner::new(ReasonerConfig::default());
+        let response = "```json\n{\"allowed\": true, \"reason\": \"ok\", \"confidence\": 0.5}\n```";
+
+        let result = reasoner.parse_response(response).unwrap();
+        assert!(result.allowed);
+        assert_eq!(result.reason, "ok");
+    }
+
+    /// An unterminated fence must fall back to the raw response, not panic.
+    #[test]
+    fn test_parse_response_unterminated_fence_does_not_panic() {
+        let reasoner = LLMReasoner::new(ReasonerConfig::default());
+        let response = "Here is the verdict:\n```json\n{\"allowed\": true, \"reason\": \"ok\", \"confidence\": 0.5}";
+
+        let result = reasoner.parse_response(response).unwrap();
+        assert!(result.allowed);
     }
 }
 
