@@ -100,6 +100,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cors_config = config.cors.clone();
     let backup_config = config.backup.clone();
     let log_path = config.log_path.clone();
+    let state_dir = config.effective_state_dir();
+    tracing::info!("Guardian state directory: {}", state_dir.display());
 
     // Initialize agent
     let agent = Arc::new(GuardianAgent::new(config).await?);
@@ -195,6 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "mfa")]
     let mfa_store = Some(Arc::new(MfaStore::new(
         auth_config.mfa_issuer.clone().unwrap_or_else(|| "Guardian Agent".to_string()),
+        Some(state_dir.clone()),
     )));
 
     let state = ServerState {

@@ -27,17 +27,30 @@ pub struct AuditFilter {
     pub limit: Option<usize>,
 }
 
-/// In-memory audit log (ring buffer by max_entries)
+/// In-memory audit log (ring buffer by max_entries), optionally persisted as
+/// an append-only JSONL journal so the admin audit trail survives restarts.
 pub struct AuditLog {
     entries: RwLock<Vec<AuditEntry>>,
     max_entries: usize,
+    /// Append-only journal path (state_dir); each record is appended and the
+    /// ring is rebuilt from its tail on startup.
+    journal: Option<std::path::PathBuf>,
 }
 
 impl AuditLog {
-    pub fn new(max_entries: usize) -> Self {
+    pub fn new(max_entries: usize, state_dir: Option<std::path::PathBuf>) -> Self {
+        let journal = state_dir.map(|dir| dir.join("admin_audit.jsonl"));
+        let mut entries: Vec<AuditEntry> = journal
+            .as_ref()
+            .map(|path| crate::state_store::load_jsonl_tail(path, max_entries.max(1)))
+            .unwrap_or_default();
+        if entries.len() > max_entries.max(1) {
+            entries.drain(0..entries.len() - max_entries.max(1));
+        }
         Self {
-            entries: RwLock::new(Vec::new()),
+            entries: RwLock::new(entries),
             max_entries: max_entries.max(1),
+            journal,
         }
     }
 
@@ -60,6 +73,13 @@ impl AuditLog {
             success,
             details,
         };
+        // Best-effort journal append before the ring insert: a persistence
+        // failure is logged, never blocks the audit record itself.
+        if let Some(ref journal) = self.journal {
+            if let Err(e) = crate::state_store::append_jsonl(journal, &entry) {
+                tracing::warn!("audit: cannot append journal {}: {}", journal.display(), e);
+            }
+        }
         let mut entries = self.entries.write().await;
         entries.push(entry);
         let n = entries.len();
@@ -103,5 +123,72 @@ impl AuditLog {
             out.truncate(limit);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The admin audit trail must survive a restart via the JSONL journal;
+    /// previously the ring buffer was wiped on every restart.
+    #[tokio::test]
+    async fn test_audit_journal_survives_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = dir.path().join("state");
+
+        {
+            let log = super::AuditLog::new(1000, Some(state.clone()));
+            log.record(
+                "alice",
+                "user.create",
+                "user",
+                "bob",
+                true,
+                None,
+            )
+            .await;
+            log.record(
+                "carol",
+                "rbac_denied",
+                "permission",
+                "/rbac/users",
+                false,
+                None,
+            )
+            .await;
+        }
+
+        // "restart": a fresh log replays the journal tail
+        let restarted = super::AuditLog::new(1000, Some(state));
+        let entries = restarted.list(&AuditFilter::default()).await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].operation, "rbac_denied");
+        assert_eq!(entries[0].actor_id, "carol");
+        assert_eq!(entries[1].operation, "user.create");
+    }
+
+    /// The ring-size cap still applies when replaying a longer journal.
+    #[tokio::test]
+    async fn test_audit_journal_respects_ring_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        {
+            let log = super::AuditLog::new(1000, Some(state.clone()));
+            for i in 0..10 {
+                log.record("actor", &format!("op-{}", i), "t", "id", true, None).await;
+            }
+        }
+        let restarted = super::AuditLog::new(3, Some(state));
+        let entries = restarted.list(&AuditFilter::default()).await;
+        assert_eq!(entries.len(), 3, "only the last max_entries survive the ring");
+        assert_eq!(entries[0].operation, "op-9");
+    }
+
+    #[tokio::test]
+    async fn test_audit_without_state_dir_stays_volatile() {
+        let log = super::AuditLog::new(10, None);
+        log.record("a", "op", "t", "id", true, None).await;
+        assert_eq!(log.list(&AuditFilter::default()).await.len(), 1);
     }
 }

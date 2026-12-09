@@ -93,6 +93,7 @@ impl GuardianAgent {
         let metrics = Arc::new(MetricsCollector::new());
 
         // Phase 1: Initialize retention manager
+        let state_dir = config.effective_state_dir();
         let retention_manager = if config.retention.enabled {
             let log_dir = config.log_path.parent()
                 .unwrap_or(std::path::Path::new("/var/lib/guardian"))
@@ -100,6 +101,7 @@ impl GuardianAgent {
             Some(Arc::new(RetentionManager::new(
                 config.retention.clone(),
                 log_dir,
+                Some(state_dir.clone()),
             )))
         } else {
             None
@@ -137,7 +139,7 @@ impl GuardianAgent {
 
         // Phase 1: Initialize RBAC
         let rbac = if config.rbac.enabled {
-            Some(Arc::new(AccessControl::new(config.rbac.clone())))
+            Some(Arc::new(AccessControl::new(config.rbac.clone(), Some(state_dir.clone()))))
         } else {
             None
         };
@@ -181,7 +183,7 @@ impl GuardianAgent {
 
         // Audit log for admin operations
         let audit_log = if config.audit.enabled {
-            Some(Arc::new(AuditLog::new(config.audit.max_entries)))
+            Some(Arc::new(AuditLog::new(config.audit.max_entries, Some(state_dir.clone()))))
         } else {
             None
         };

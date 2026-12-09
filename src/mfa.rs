@@ -3,6 +3,7 @@
 use crate::GuardianResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use tokio::sync::RwLock;
 
 #[cfg(feature = "mfa")]
@@ -18,17 +19,38 @@ pub struct MfaSetupResult {
 }
 
 /// MFA store: per-user TOTP secrets (base32). Used with RBAC user.mfa_enabled.
+/// When constructed with a state directory, secrets persist across restarts
+/// (previously a restart silently locked out every MFA-enrolled user).
 pub struct MfaStore {
     /// user_id -> base32 secret
     secrets: RwLock<HashMap<String, String>>,
     issuer: String,
+    state_path: Option<PathBuf>,
 }
 
 impl MfaStore {
-    pub fn new(issuer: String) -> Self {
+    pub fn new(issuer: String, state_dir: Option<PathBuf>) -> Self {
+        let state_path = state_dir.map(|dir| dir.join("mfa_secrets.json"));
+        // Fail-open-with-warning on load (see state_store): a corrupt or
+        // missing file means "no enrolled users", never a startup failure.
+        let secrets = state_path
+            .as_ref()
+            .and_then(|path| crate::state_store::load_json::<HashMap<String, String>>(path))
+            .unwrap_or_default();
         Self {
-            secrets: RwLock::new(HashMap::new()),
+            secrets: RwLock::new(secrets),
             issuer,
+            state_path,
+        }
+    }
+
+    /// Best-effort persistence of the secrets map (owner-only file).
+    async fn persist(&self) {
+        if let Some(ref path) = self.state_path {
+            let secrets = self.secrets.read().await;
+            if let Err(e) = crate::state_store::save_json(path, &*secrets) {
+                tracing::warn!("mfa: cannot persist secrets to {}: {}", path.display(), e);
+            }
         }
     }
 
@@ -96,6 +118,8 @@ impl MfaStore {
         if valid {
             let mut secrets = self.secrets.write().await;
             secrets.insert(user_id.to_string(), secret_base32.to_string());
+            drop(secrets);
+            self.persist().await;
             Ok(())
         } else {
             Err(crate::GuardianError::InternalError("Invalid MFA code".to_string()))
@@ -151,15 +175,70 @@ impl MfaStore {
         false
     }
 
-    /// Remove stored secret for user (disable MFA).
+    /// Remove stored secret for user (disable MFA; persisted).
     pub async fn disable(&self, user_id: &str) {
         let mut secrets = self.secrets.write().await;
         secrets.remove(user_id);
+        drop(secrets);
+        self.persist().await;
     }
 
     /// Check if we have a stored secret for this user (MFA is enabled in store).
     pub async fn has_mfa(&self, user_id: &str) -> bool {
         let secrets = self.secrets.read().await;
         secrets.contains_key(user_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "mfa")]
+    #[tokio::test]
+    async fn test_mfa_secrets_survive_restart() {
+        use totp_rs::{Algorithm, Secret, TOTP};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = Some(dir.path().join("state"));
+        let issuer = "Guardian Test".to_string();
+
+        let setup = {
+            let store = MfaStore::new(issuer.clone(), state.clone());
+            let setup = store.create_secret("alice").unwrap();
+            // generate a currently-valid code for the fresh secret
+            let secret_bytes = Secret::Encoded(setup.secret_base32.clone()).to_bytes().unwrap();
+            let totp = TOTP::new(
+                Algorithm::SHA1,
+                6,
+                1,
+                30,
+                secret_bytes,
+                Some(issuer.clone()),
+                "alice".to_string(),
+            )
+            .unwrap();
+            let code = totp.generate_current().unwrap();
+            store
+                .verify_and_enable("alice", &setup.secret_base32, &code)
+                .await
+                .unwrap();
+            assert!(store.has_mfa("alice").await);
+            setup
+        };
+        drop(setup);
+
+        // "restart": previously every MFA-enrolled user was permanently
+        // locked out because the in-memory secret map was wiped.
+        let restarted = MfaStore::new(issuer, state.clone());
+        assert!(
+            restarted.has_mfa("alice").await,
+            "MFA enrollment must survive restart"
+        );
+
+        // disable persists too
+        restarted.disable("alice").await;
+        let after = MfaStore::new("Guardian Test".to_string(), state);
+        assert!(!after.has_mfa("alice").await);
     }
 }

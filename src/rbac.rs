@@ -119,14 +119,42 @@ impl Default for AccessControlConfig {
 pub struct AccessControl {
     config: std::sync::Arc<tokio::sync::RwLock<AccessControlConfig>>,
     access_log: Vec<AccessLogEntry>,
+    /// Where the users map persists across restarts (state_dir). Runtime
+    /// user CRUD previously vanished on restart; config remains the source
+    /// of truth for the first boot, after which persisted users win.
+    users_state_path: Option<std::path::PathBuf>,
 }
 
 impl AccessControl {
-    /// Create a new access control manager
-    pub fn new(config: AccessControlConfig) -> Self {
+    /// Create a new access control manager. When `state_dir` is provided,
+    /// previously persisted users are loaded (overriding same-id config
+    /// users) and every user mutation is persisted.
+    pub fn new(config: AccessControlConfig, state_dir: Option<std::path::PathBuf>) -> Self {
+        let users_state_path = state_dir.map(|dir| dir.join("rbac_users.json"));
+        let mut config = config;
+        if let Some(users) = users_state_path
+            .as_ref()
+            .and_then(|path| crate::state_store::load_json::<HashMap<String, User>>(path))
+        {
+            for (id, user) in users {
+                config.users.insert(id, user);
+            }
+        }
         Self {
             config: std::sync::Arc::new(tokio::sync::RwLock::new(config)),
             access_log: Vec::new(),
+            users_state_path,
+        }
+    }
+
+    /// Best-effort persistence of the users map; failures are logged and
+    /// never block the in-memory mutation.
+    async fn persist_users(&self) {
+        if let Some(ref path) = self.users_state_path {
+            let config = self.config.read().await;
+            if let Err(e) = crate::state_store::save_json(path, &config.users) {
+                tracing::warn!("rbac: cannot persist users to {}: {}", path.display(), e);
+            }
         }
     }
 
@@ -173,6 +201,8 @@ impl AccessControl {
     pub async fn add_user(&self, user: User) -> GuardianResult<()> {
         let mut config = self.config.write().await;
         config.users.insert(user.user_id.clone(), user);
+        drop(config);
+        self.persist_users().await;
         Ok(())
     }
 
@@ -180,6 +210,8 @@ impl AccessControl {
     pub async fn remove_user(&self, user_id: &str) -> GuardianResult<()> {
         let mut config = self.config.write().await;
         config.users.remove(user_id);
+        drop(config);
+        self.persist_users().await;
         Ok(())
     }
 
@@ -187,6 +219,8 @@ impl AccessControl {
     pub async fn update_user(&self, user: User) -> GuardianResult<()> {
         let mut config = self.config.write().await;
         config.users.insert(user.user_id.clone(), user);
+        drop(config);
+        self.persist_users().await;
         Ok(())
     }
 
@@ -249,7 +283,7 @@ mod tests {
         };
         config.users.insert("test_user".to_string(), user);
 
-        let rbac = AccessControl::new(config);
+        let rbac = AccessControl::new(config, None);
         
         assert!(rbac.has_permission("test_user", Permission::ReadLogs).await);
         assert!(rbac.has_permission("test_user", Permission::DeleteLogs).await);
@@ -269,10 +303,48 @@ mod tests {
         };
         config.users.insert("viewer".to_string(), user);
 
-        let rbac = AccessControl::new(config);
+        let rbac = AccessControl::new(config, None);
         
         assert!(rbac.has_permission("viewer", Permission::ReadLogsFiltered).await);
         assert!(!rbac.has_permission("viewer", Permission::DeleteLogs).await);
+    }
+
+    /// Users added at runtime must survive a restart; previously runtime
+    /// user CRUD vanished (config was the only durable source).
+    #[tokio::test]
+    async fn test_rbac_users_survive_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let mut config = AccessControlConfig::default();
+        config.enabled = true;
+
+        {
+            let rbac = AccessControl::new(config.clone(), Some(state.clone()));
+            rbac.add_user(User {
+                user_id: "runtime-user".to_string(),
+                roles: vec![Role::Admin],
+                permissions: Vec::new(),
+                mfa_enabled: false,
+                metadata: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        }
+
+        let restarted = AccessControl::new(config, Some(state));
+        assert!(
+            restarted.has_permission("runtime-user", Permission::ManageRBAC).await,
+            "runtime-added user must survive restart with its role"
+        );
+
+        // removal persists too
+        restarted.remove_user("runtime-user").await.unwrap();
+        let after = AccessControl::new(
+            AccessControlConfig::default(),
+            Some(dir.path().join("state")),
+        );
+        let users = after.list_users().await;
+        assert!(!users.iter().any(|u| u.user_id == "runtime-user"));
     }
 }
 

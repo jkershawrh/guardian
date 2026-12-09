@@ -13,6 +13,7 @@ pub mod config;
 pub mod error;
 pub mod metrics;
 pub mod agent;
+pub mod state_store;
 pub mod retention;
 pub mod pii;
 pub mod encryption;

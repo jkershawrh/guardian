@@ -20,7 +20,7 @@ A lightweight, high-performance safety coprocessor for AI workflows and infrastr
 **Currently in beta.** Suitable for evaluation, development, and non-critical deployments.
 
 - **Production:** Use behind a **reverse proxy** (nginx, Caddy, Traefik) for TLS (HTTPS). Native TLS is not yet implemented; the server runs HTTP only.
-- **Limitations:** Authentication (`auth.enabled`) and per-route RBAC (`rbac.enabled`) default to off for development and produce a loud startup warning until enabled; with both on, roles are enforced per route and denials land in the admin audit log (see the Configuration section). Audit log and MFA secrets are in-memory and do not persist across restarts. See [docs/FULL_SYSTEM_ANALYSIS.md](docs/FULL_SYSTEM_ANALYSIS.md) for a full analysis and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment guidance.
+- **Limitations:** Authentication (`auth.enabled`) and per-route RBAC (`rbac.enabled`) default to off for development and produce a loud startup warning until enabled; with both on, roles are enforced per route and denials land in the admin audit log (see the Configuration section). Legal holds, MFA secrets, the admin audit journal and runtime-added RBAC users persist to the state directory (`state_dir`, default `/var/lib/guardian/state`); native TLS is still not built, so use a reverse proxy for HTTPS. See [docs/FULL_SYSTEM_ANALYSIS.md](docs/FULL_SYSTEM_ANALYSIS.md) for a full analysis and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment guidance.
 
 ## 🎯 What Is Guardian Agent?
 

@@ -66,16 +66,28 @@ pub struct RetentionManager {
     log_directory: PathBuf,
     legal_holds: Arc<RwLock<Vec<String>>>, // Log entry IDs or file paths on legal hold
     last_run_stats: Arc<RwLock<Option<RetentionStats>>>,
+    /// Where the legal-hold list persists across restarts (state_dir). A
+    /// restart without persistence used to resume deleting held files.
+    holds_state_path: Option<PathBuf>,
 }
 
 impl RetentionManager {
-    /// Create a new retention manager
-    pub fn new(config: RetentionConfig, log_directory: PathBuf) -> Self {
+    /// Create a new retention manager. When `state_dir` is provided, the
+    /// legal-hold list is loaded from it and every mutation is persisted.
+    pub fn new(config: RetentionConfig, log_directory: PathBuf, state_dir: Option<PathBuf>) -> Self {
+        let holds_state_path = state_dir.map(|dir| dir.join("retention_holds.json"));
+        // Fail-open-with-warning on load: a missing or corrupt state file
+        // means "no holds recorded", logged by state_store.
+        let holds = holds_state_path
+            .as_ref()
+            .and_then(|path| crate::state_store::load_json::<Vec<String>>(path))
+            .unwrap_or_default();
         Self {
             config: Arc::new(RwLock::new(config)),
             log_directory,
-            legal_holds: Arc::new(RwLock::new(Vec::new())),
+            legal_holds: Arc::new(RwLock::new(holds)),
             last_run_stats: Arc::new(RwLock::new(None)),
+            holds_state_path,
         }
     }
 
@@ -176,20 +188,37 @@ impl RetentionManager {
         self.last_run_stats.read().await.clone().unwrap_or_default()
     }
 
-    /// Add a file to legal hold
+    /// Add a file to legal hold (persisted to state_dir when configured)
     pub async fn add_legal_hold(&self, file_path: String) -> GuardianResult<()> {
         let mut legal_holds = self.legal_holds.write().await;
         if !legal_holds.contains(&file_path) {
             legal_holds.push(file_path);
         }
+        self.persist_holds(&legal_holds);
         Ok(())
     }
 
-    /// Remove a file from legal hold
+    /// Remove a file from legal hold (persisted to state_dir when configured)
     pub async fn remove_legal_hold(&self, file_path: &str) -> GuardianResult<()> {
         let mut legal_holds = self.legal_holds.write().await;
         legal_holds.retain(|f| f != file_path);
+        self.persist_holds(&legal_holds);
         Ok(())
+    }
+
+    /// Best-effort persistence of the hold list; a failure is logged and
+    /// never blocks the in-memory operation.
+    fn persist_holds(&self, holds: &[String]) {
+        if let Some(ref path) = self.holds_state_path {
+            let to_write = holds.to_vec();
+            if let Err(e) = crate::state_store::save_json(path, &to_write) {
+                tracing::warn!(
+                    "retention: cannot persist legal holds to {}: {}",
+                    path.display(),
+                    e
+                );
+            }
+        }
     }
 
     /// List file paths currently on legal hold
@@ -240,7 +269,7 @@ mod tests {
         let log_dir = temp_dir.path().to_path_buf();
         
         let config = RetentionConfig::default();
-        let manager = RetentionManager::new(config, log_dir);
+        let manager = RetentionManager::new(config, log_dir, None);
         
         assert!(manager.log_directory.exists() || manager.log_directory.parent().unwrap().exists());
     }
@@ -250,6 +279,57 @@ mod tests {
         let policy = RetentionPolicy::default();
         assert_eq!(policy.retention_days, 90);
         assert_eq!(policy.archive_after_days, Some(30));
+    }
+
+    /// A legal hold must survive a restart: previously the hold list was
+    /// in-memory only, so a restart resumed deleting held files.
+    #[tokio::test]
+    async fn test_legal_holds_survive_restart() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let log_dir_orig = dir.path().join("logs");
+        std::fs::create_dir_all(&log_dir_orig).unwrap();
+        let config = RetentionConfig::default();
+
+        {
+            let manager =
+                RetentionManager::new(config.clone(), log_dir_orig.clone(), Some(state.clone()));
+            manager
+                .add_legal_hold("/var/lib/guardian/hold-me.jsonl".to_string())
+                .await
+                .unwrap();
+        }
+
+        // "restart": a fresh manager over the same state directory
+        let restarted =
+            RetentionManager::new(config, log_dir_orig.clone(), Some(state.clone()));
+        assert_eq!(
+            restarted.list_legal_holds().await,
+            vec!["/var/lib/guardian/hold-me.jsonl".to_string()]
+        );
+
+        // and removal also persists
+        restarted
+            .remove_legal_hold("/var/lib/guardian/hold-me.jsonl")
+            .await
+            .unwrap();
+        let after_removal =
+            RetentionManager::new(RetentionConfig::default(), log_dir_orig, Some(state));
+        assert!(after_removal.list_legal_holds().await.is_empty());
+    }
+
+    /// Holds state must never apply when no state dir is configured.
+    #[tokio::test]
+    async fn test_legal_holds_without_state_dir_stay_volatile() {
+        let dir = TempDir::new().unwrap();
+        let log_dir = dir.path().to_path_buf();
+        let config = RetentionConfig::default();
+        let manager = RetentionManager::new(config.clone(), log_dir, None);
+        manager
+            .add_legal_hold("/tmp/held.jsonl".to_string())
+            .await
+            .unwrap();
+        assert!(manager.list_legal_holds().await.len() == 1);
     }
 }
 

@@ -39,6 +39,12 @@ logging:
   level: "info"
   json_format: false
 
+# Durable component state (legal holds, MFA TOTP secrets, the admin audit
+# journal, RBAC users added at runtime). Defaults to
+# /var/lib/guardian/state (the parent of log_path plus "state"); state
+# files are owner-only and written atomically.
+# state_dir: "/var/lib/guardian/state"
+
 # Optional: Audit collector URL for remote logging
 # audit_collector_url: "http://localhost:9090/api/v1/audit"
 

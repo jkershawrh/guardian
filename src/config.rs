@@ -83,6 +83,12 @@ pub struct GuardianConfig {
     #[serde(default)]
     pub logging: LoggingConfig,
 
+    /// Directory for durable component state (legal holds, MFA secrets,
+    /// the admin audit journal, RBAC users added at runtime). Defaults to
+    /// `<parent of log_path>/state`.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+
     /// Backup scheduling and destination (local and optional cloud)
     #[serde(default)]
     pub backup: BackupConfig,
@@ -368,12 +374,26 @@ impl Default for GuardianConfig {
             cors: CorsConfig::default(),
             audit: AuditConfig::default(),
             logging: LoggingConfig::default(),
+            state_dir: None,
             backup: BackupConfig::default(),
         }
     }
 }
 
 impl GuardianConfig {
+    /// The directory durable component state lives in: `state_dir` when
+    /// configured, otherwise `<parent of log_path>/state` (e.g.
+    /// `/var/lib/guardian/state` for the default log path).
+    pub fn effective_state_dir(&self) -> PathBuf {
+        if let Some(ref dir) = self.state_dir {
+            return dir.clone();
+        }
+        self.log_path
+            .parent()
+            .map(|p| p.join("state"))
+            .unwrap_or_else(|| PathBuf::from("state"))
+    }
+
     /// Load configuration from YAML file
     pub fn from_file(path: &PathBuf) -> crate::GuardianResult<Self> {
         let content = std::fs::read_to_string(path)
