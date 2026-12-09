@@ -59,7 +59,6 @@ Guardian Agent is a **safety coprocessor** — a lightweight runtime that sits b
 - 📝 **Immutable Logging**: Cryptographically signed, append-only audit logs
 - ⚡ **High Performance**: Async I/O, 10000+ req/s throughput
 - 📊 **Observability**: Built-in metrics collection
-- 🔄 **Hot Reload**: Zero-downtime policy updates
 - 🌍 **Cross-Platform**: Linux, macOS, Windows, ARM, x86_64
 - 🐳 **Docker Ready**: Multi-architecture Docker images
 - 📦 **Single Binary**: No dependencies, easy deployment
@@ -360,7 +359,7 @@ Prometheus metrics endpoint.
 
 ### `POST /policies/reload`
 
-Reload policies without restart (hot reload).
+Reset the internal policy bundle. Note: true zero-downtime policy reload is not implemented yet — in OPA-server mode the policies live in (and are reloaded on) the OPA server itself; inline `policies` are re-read from config only on restart (see docs/NEXT_STEPS.md).
 
 ### Phase 1: Compliance Endpoints
 
@@ -788,10 +787,11 @@ curl http://localhost:8080/metrics
 
 ### Key Metrics
 
-- `guardian_validations_total` - Total validations
-- `guardian_validation_latency_seconds` - Validation latency
-- `guardian_cache_size` - Cache size
-- `guardian_errors_total` - Error count
+- `guardian_validations_total` - Total validations (also `_allowed`, `_denied`)
+- `guardian_validation_latency_seconds` - Validation latency histogram (cumulative buckets 1ms-5s, `_sum`, `_count`)
+- `guardian_errors_total` and `guardian_errors_by_type{type=...}` - Validation errors (policy, LLM reasoning, capability)
+- `guardian_llm_reasoning_total` - Times the LLM reasoner was consulted
+- `guardian_cache_hits` / `guardian_cache_misses` - Cache counters (note: no response cache is implemented yet, so these stay at 0)
 
 ### Health Check
 
@@ -881,12 +881,14 @@ RUST_LOG=debug ./target/release/guardian-server
 
 ## 📚 Advanced Usage
 
-### Hot Reload Policies
+### Reset the Policy Bundle
 
 ```bash
-# Reload policies without restart
+# Ask the agent to discard its cached policy bundle
 curl -X POST http://localhost:8080/policies/reload
 ```
+
+True zero-downtime policy reload is not implemented yet: in OPA-server mode the policies live in the OPA server and reload there; inline `policies` are re-read from config only on restart (**not** a hot reload — see docs/NEXT_STEPS.md).
 
 ### Batch Validation
 
@@ -1143,8 +1145,8 @@ docker buildx build \
 
 1. **Use static binary** - No dependencies
 2. **Enable rate limiting** - Prevent abuse
-3. **Configure hot reload** - Zero downtime updates
-4. **Set up monitoring** - Track metrics
+3. **Back up the state directory** - Legal holds, MFA secrets, the audit journal and runtime-added RBAC users persist in `state_dir`
+4. **Set up monitoring** - Scrape `/metrics` (Prometheus format)
 5. **Use HTTPS** - Reverse proxy (nginx, Traefik)
 6. **Secure keys** - Store signing keys securely
 7. **Rotate logs** - Configure log rotation

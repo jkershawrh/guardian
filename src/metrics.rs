@@ -158,6 +158,7 @@ impl MetricsCollector {
             errors_total: self.errors_total.load(Ordering::Relaxed),
             llm_reasoning_total: self.llm_reasoning_total.load(Ordering::Relaxed),
             avg_latency_ms,
+            latency_count: count,
             error_by_type,
             latency_histogram,
         }
@@ -175,6 +176,7 @@ pub struct MetricsSnapshot {
     pub errors_total: u64,
     pub llm_reasoning_total: u64,
     pub avg_latency_ms: f64,
+    pub latency_count: u64,
     pub error_by_type: HashMap<String, u64>,
     pub latency_histogram: Vec<(u64, u64)>,
 }

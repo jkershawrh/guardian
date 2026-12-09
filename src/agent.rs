@@ -247,12 +247,19 @@ impl GuardianAgent {
 
         // Validate with policy validator
         let validator = self.policy_validator.read().await;
-        let policy_result = validator.validate(action, &input_map).await?;
+        let policy_result = match validator.validate(action, &input_map).await {
+            Ok(result) => result,
+            Err(e) => {
+                self.metrics.record_error_by_type("policy_validation").await;
+                return Err(e);
+            }
+        };
 
         // Determine if LLM reasoning is needed
         let (allowed, reason, confidence) = if policy_result.needs_reasoning {
             // Use LLM reasoner if available
             if let Some(ref reasoner) = self.reasoner {
+                self.metrics.record_llm_reasoning();
                 match reasoner.reason(
                     action,
                     &self.config.policies,
@@ -263,6 +270,7 @@ impl GuardianAgent {
                     }
                     Err(e) => {
                         // If LLM fails, deny by default for safety
+                        self.metrics.record_error_by_type("llm_reasoning").await;
                         tracing::warn!("LLM reasoning failed: {}, denying by default", e);
                         (false, format!("LLM reasoning failed: {} (denied for safety)", e), 0.3)
                     }
@@ -338,6 +346,7 @@ impl GuardianAgent {
 
         // Record metrics
         self.metrics.record_validation(allowed, false);
+        self.metrics.record_latency_from_instant(start).await;
 
         Ok(ValidationResult {
             allowed,
@@ -357,11 +366,17 @@ impl GuardianAgent {
         expected_action: Option<&str>,
         expected_resource: Option<&str>,
     ) -> GuardianResult<crate::capability_gate::CapabilityValidationResult> {
-        let result = self.capability_gate.validate_capability(
+        let result = match self.capability_gate.validate_capability(
             token,
             expected_action,
             expected_resource,
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                self.metrics.record_error_by_type("capability_validation").await;
+                return Err(e);
+            }
+        };
 
         // Log the validation (PII redaction applied when pii_detector is enabled)
         let action_json = serde_json::json!({

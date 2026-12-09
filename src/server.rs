@@ -415,6 +415,7 @@ pub fn create_router(state: ServerState) -> Router {
     let protected_routes = Router::new()
         // Core endpoints
         .route("/validate", post(validate_action))
+        .route("/validate/batch", post(validate_batch))
         .route("/capability", post(validate_capability))
         .route("/metrics", get(get_metrics))
         .route("/policies/reload", post(reload_policies))
@@ -520,26 +521,45 @@ async fn health_ready(State(state): State<ServerState>) -> (StatusCode, Response
     )
 }
 
-async fn validate_action(
-    State(state): State<ServerState>,
-    Json(request): Json<ValidateRequest>,
-) -> Result<ResponseJson<ValidateResponse>, ServerError> {
+/// Batch validation request: each entry is the same shape as /validate.
+#[derive(Deserialize)]
+pub struct BatchValidateRequest {
+    pub actions: Vec<ValidateRequest>,
+    /// Run the validations concurrently (default false = sequential).
+    #[serde(default)]
+    pub parallel: bool,
+}
+
+/// Batch validation response
+#[derive(Serialize)]
+pub struct BatchValidateResponse {
+    pub results: Vec<ValidateResponse>,
+    pub total_latency_ms: f64,
+    pub success_count: usize,
+    pub denied_count: usize,
+}
+
+/// Run one validation and package it exactly like the /validate handler.
+async fn run_validation(
+    agent: std::sync::Arc<GuardianAgent>,
+    request: ValidateRequest,
+) -> Result<ValidateResponse, ServerError> {
     let start = std::time::Instant::now();
 
-    let action_map: std::collections::HashMap<String, serde_json::Value> = 
+    let action_map: std::collections::HashMap<String, serde_json::Value> =
         serde_json::from_value(request.action.clone())
             .unwrap_or_default();
-    
-    let input_map: std::collections::HashMap<String, serde_json::Value> = 
+
+    let input_map: std::collections::HashMap<String, serde_json::Value> =
         request.input_data
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-    
-    let context_map: Option<std::collections::HashMap<String, serde_json::Value>> = 
+
+    let context_map: Option<std::collections::HashMap<String, serde_json::Value>> =
         request.context
             .and_then(|v| serde_json::from_value(v).ok());
 
-    let result = state.agent.validate_action(
+    let result = agent.validate_action(
         &action_map,
         Some(&input_map),
         context_map.as_ref(),
@@ -547,7 +567,7 @@ async fn validate_action(
 
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    Ok(ResponseJson(ValidateResponse {
+    Ok(ValidateResponse {
         allowed: result.allowed,
         reason: result.reason,
         verdict_id: result.verdict_id,
@@ -555,6 +575,94 @@ async fn validate_action(
         confidence: result.confidence,
         latency_ms,
         capability_token: result.capability_token,
+    })
+}
+
+async fn validate_action(
+    State(state): State<ServerState>,
+    Json(request): Json<ValidateRequest>,
+) -> Result<ResponseJson<ValidateResponse>, ServerError> {
+    let response = run_validation(state.agent.clone(), request).await?;
+    Ok(ResponseJson(response))
+}
+
+/// Batch validation: validate many actions in one request, optionally in
+/// parallel. A per-action internal error does not abort the batch: that
+/// entry comes back denied for safety, matching the single endpoint's
+/// fail-closed posture.
+async fn validate_batch(
+    State(state): State<ServerState>,
+    Json(request): Json<BatchValidateRequest>,
+) -> Result<ResponseJson<BatchValidateResponse>, StatusCode> {
+    if request.actions.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let start = std::time::Instant::now();
+
+    let mut results: Vec<ValidateResponse> = Vec::with_capacity(request.actions.len());
+    if request.parallel {
+        let mut join_set: tokio::task::JoinSet<Result<ValidateResponse, ServerError>> =
+            tokio::task::JoinSet::new();
+        for item in request.actions {
+            join_set.spawn(run_validation(state.agent.clone(), item));
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(response)) => results.push(response),
+                Ok(Err(e)) => {
+                    // ServerError already logged the detail; deny for safety.
+                    let _ = e;
+                    results.push(ValidateResponse {
+                        allowed: false,
+                        reason: "Validation error (denied for safety)".to_string(),
+                        verdict_id: String::new(),
+                        device_id: state.agent.device_id().to_string(),
+                        confidence: 0.0,
+                        latency_ms: 0.0,
+                        capability_token: None,
+                    });
+                }
+                Err(join_error) => {
+                    tracing::error!("batch validation task failed: {}", join_error);
+                    results.push(ValidateResponse {
+                        allowed: false,
+                        reason: "Validation task failed (denied for safety)".to_string(),
+                        verdict_id: String::new(),
+                        device_id: state.agent.device_id().to_string(),
+                        confidence: 0.0,
+                        latency_ms: 0.0,
+                        capability_token: None,
+                    });
+                }
+            }
+        }
+    } else {
+        for item in request.actions {
+            match run_validation(state.agent.clone(), item).await {
+                Ok(response) => results.push(response),
+                Err(e) => {
+                    let _ = e;
+                    results.push(ValidateResponse {
+                        allowed: false,
+                        reason: "Validation error (denied for safety)".to_string(),
+                        verdict_id: String::new(),
+                        device_id: state.agent.device_id().to_string(),
+                        confidence: 0.0,
+                        latency_ms: 0.0,
+                        capability_token: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let success_count = results.iter().filter(|r| r.allowed).count();
+    let denied_count = results.len() - success_count;
+    Ok(ResponseJson(BatchValidateResponse {
+        results,
+        total_latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+        success_count,
+        denied_count,
     }))
 }
 
@@ -588,9 +696,102 @@ async fn validate_capability(
     })))
 }
 
-async fn get_metrics(State(state): State<ServerState>) -> ResponseJson<serde_json::Value> {
+/// Render the validation-pipeline metrics in Prometheus text format
+/// (0.0.4). Metric name set: guardian_validations_total, _allowed, _denied,
+/// guardian_errors_total (+ errors_by_type labels), guardian_llm_reasoning_total,
+/// guardian_cache_hits/_misses, and the guardian_validation_latency_seconds
+/// histogram (cumulative buckets; the mean is exported since only the
+/// summary average is tracked internally).
+fn render_prometheus(m: &crate::metrics::MetricsSnapshot) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+
+    let _ = writeln!(out, "# HELP guardian_validations_total Total actions validated.");
+    let _ = writeln!(out, "# TYPE guardian_validations_total counter");
+    let _ = writeln!(out, "guardian_validations_total {}", m.validations_total);
+
+    let _ = writeln!(out, "# TYPE guardian_validations_allowed counter");
+    let _ = writeln!(out, "guardian_validations_allowed {}", m.validations_allowed);
+
+    let _ = writeln!(out, "# TYPE guardian_validations_denied counter");
+    let _ = writeln!(out, "guardian_validations_denied {}", m.validations_denied);
+
+    let _ = writeln!(out, "# TYPE guardian_cache_hits counter");
+    let _ = writeln!(out, "guardian_cache_hits {}", m.cache_hits);
+
+    let _ = writeln!(out, "# TYPE guardian_cache_misses counter");
+    let _ = writeln!(out, "guardian_cache_misses {}", m.cache_misses);
+
+    let _ = writeln!(out, "# HELP guardian_errors_total Total validation errors.");
+    let _ = writeln!(out, "# TYPE guardian_errors_total counter");
+    let _ = writeln!(out, "guardian_errors_total {}", m.errors_total);
+
+    let _ = writeln!(
+        out,
+        "# HELP guardian_llm_reasoning_total Times the LLM reasoner was consulted."
+    );
+    let _ = writeln!(out, "# TYPE guardian_llm_reasoning_total counter");
+    let _ = writeln!(out, "guardian_llm_reasoning_total {}", m.llm_reasoning_total);
+
+    // Errors by type, label-escaped, sorted for stable output.
+    let mut by_type: Vec<(&String, &u64)> = m.error_by_type.iter().collect();
+    by_type.sort_by(|a, b| a.0.cmp(b.0));
+    for (kind, count) in by_type {
+        let escaped = kind.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(
+            out,
+            "guardian_errors_by_type{{type=\"{}\"}} {}",
+            escaped,
+            count
+        );
+    }
+
+    // Latency histogram. Bucket counts are per-range internally; export
+    // cumulative buckets as Prometheus requires. The bucket boundaries in
+    // seconds match the internal ns thresholds: 1ms..5s.
+    let bounds_secs: [f64; 8] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0];
+    let _ = writeln!(
+        out,
+        "# HELP guardian_validation_latency_seconds Validation latency."
+    );
+    let _ = writeln!(out, "# TYPE guardian_validation_latency_seconds histogram");
+    let mut cumulative = 0u64;
+    for (i, (_ns, count)) in m.latency_histogram.iter().enumerate() {
+        cumulative += count;
+        let bound = bounds_secs.get(i).copied().unwrap_or(5.0);
+        let _ = writeln!(
+            out,
+            "guardian_validation_latency_seconds_bucket{{le=\"{}\"}} {}",
+            bound,
+            cumulative
+        );
+    }
+    let _ = writeln!(
+        out,
+        "guardian_validation_latency_seconds_bucket{{le=\"+Inf\"}} {}",
+        m.latency_count
+    );
+    let sum_seconds = m.avg_latency_ms / 1000.0 * m.latency_count as f64;
+    let _ = writeln!(out, "guardian_validation_latency_seconds_sum {}", sum_seconds);
+    let _ = writeln!(out, "guardian_validation_latency_seconds_count {}", m.latency_count);
+
+    out
+}
+
+/// Prometheus text exposition (format 0.0.4). The JSON snapshot remains
+/// available via GET /health.
+async fn get_metrics(State(state): State<ServerState>) -> Response {
     let metrics = state.agent.get_metrics().await;
-    ResponseJson(serde_json::json!(metrics))
+    let body = render_prometheus(&metrics);
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
 }
 
 async fn reload_policies(
@@ -1626,5 +1827,127 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "an undecodable token is an invalid credential, not a 500"
         );
+    }
+
+    #[tokio::test]
+    async fn test_batch_validation_sequential() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/validate/batch",
+                Some("viewer-key"),
+                Some(
+                    r#"{"actions": [
+                        {"action": {"type": "file_write", "resource": "/tmp/a.txt"}},
+                        {"action": {"type": "file_read", "resource": "/tmp/b.txt"}}
+                    ], "parallel": false}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(bytes.as_ref()).unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        assert_eq!(body["denied_count"], serde_json::json!(2), "no OPA/reasoner: all denied for safety");
+        assert_eq!(body["success_count"], serde_json::json!(0));
+        assert!(body["total_latency_ms"].as_f64().unwrap() >= 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_batch_validation_parallel() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/validate/batch",
+                Some("viewer-key"),
+                Some(
+                    r#"{"actions": [
+                        {"action": {"type": "file_write", "resource": "/tmp/1.txt"}},
+                        {"action": {"type": "file_write", "resource": "/tmp/2.txt"}},
+                        {"action": {"type": "file_write", "resource": "/tmp/3.txt"}}
+                    ], "parallel": true}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(bytes.as_ref()).unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 3);
+        assert_eq!(body["denied_count"], serde_json::json!(3));
+    }
+
+    #[tokio::test]
+    async fn test_batch_validation_empty_is_bad_request() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/validate/batch",
+                Some("viewer-key"),
+                Some(r#"{"actions": []}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_endpoint_is_prometheus_text() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        // Produce two validations first so counters and the latency
+        // histogram are non-trivial.
+        for uri in ["/validate", "/validate"] {
+            let _ = uri;
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/validate",
+                    Some("viewer-key"),
+                    Some(r#"{"action": {"type": "file_write", "resource": "/tmp/x.txt"}}"#),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = app
+            .oneshot(request("GET", "/metrics", Some("viewer-key"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            content_type.starts_with("text/plain"),
+            "/metrics must be Prometheus text, got content-type: {}",
+            content_type
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(bytes.as_ref()).to_string();
+        assert!(text.contains("# HELP guardian_validations_total Total actions validated."));
+        assert!(text.contains("# TYPE guardian_validations_total counter"));
+        assert!(text.contains("guardian_validations_total 2"));
+        assert!(text.contains("guardian_validations_denied 2"));
+        assert!(text.contains("guardian_validation_latency_seconds_bucket{le=\"+Inf\"} 2"));
+        assert!(text.contains("guardian_validation_latency_seconds_count 2"));
+        assert!(text.contains("guardian_validation_latency_seconds_sum "));
     }
 }
