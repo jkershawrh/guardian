@@ -1,7 +1,14 @@
 //! Python bindings for Guardian Agent using PyO3
+//!
+//! The binding accepts Python dicts for action/verdict/metadata payloads.
+//! PyO3 does not implement `FromPyObject` for `serde_json::Value`, so dicts
+//! are converted recursively by `dict_to_json`. Constructors that mix
+//! optional and required parameters carry explicit `#[pyo3(signature)]`
+//! annotations (required since ambiguous Option-then-required signatures
+//! became a compile error).
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyAny, PyDict, PyList};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -9,6 +16,90 @@ use crate::{
     PolicyValidator, ImmutableLogger, CapabilityGate, GuardianConfig,
     GuardianResult, GuardianError,
 };
+
+/// Recursively convert a Python value into a `serde_json::Value`.
+/// Keys of nested dicts must be strings (non-string keys are skipped).
+fn any_to_json(value: &PyAny) -> serde_json::Value {
+    use serde_json::Value;
+    if value.is_none() {
+        return Value::Null;
+    }
+    if let Ok(b) = value.extract::<bool>() {
+        return Value::Bool(b);
+    }
+    if let Ok(i) = value.extract::<i64>() {
+        return Value::from(i);
+    }
+    if let Ok(u) = value.extract::<u64>() {
+        return Value::from(u);
+    }
+    if let Ok(f) = value.extract::<f64>() {
+        return Value::from(f);
+    }
+    if let Ok(s) = value.extract::<String>() {
+        return Value::String(s);
+    }
+    if let Ok(dict) = value.downcast::<PyDict>() {
+        return dict_to_json(dict);
+    }
+    if let Ok(list) = value.downcast::<PyList>() {
+        return Value::Array(
+            list.iter().map(any_to_json).collect(),
+        );
+    }
+    // Dates, objects and anything exotic degrade to their string form
+    // rather than silently becoming empty structures.
+    Value::String(
+        value
+            .repr()
+            .map(|r| r.to_string())
+            .unwrap_or_else(|_| "<unrepr-able object>".to_string()),
+    )
+}
+
+/// Convert a Python dict into a JSON object (non-string keys are skipped).
+fn dict_to_json(dict: &PyDict) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (key, value) in dict.iter() {
+        if let Ok(k) = key.extract::<String>() {
+            map.insert(k, any_to_json(value));
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Convert a JSON value back into a Python object.
+fn json_to_py(py: Python, value: &serde_json::Value) -> PyObject {
+    use serde_json::Value;
+    match value {
+        Value::Null => py.None(),
+        Value::Bool(b) => b.to_object(py),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.to_object(py)
+            } else if let Some(u) = n.as_u64() {
+                u.to_object(py)
+            } else {
+                n.as_f64().unwrap_or_default().to_object(py)
+            }
+        }
+        Value::String(s) => s.to_object(py),
+        Value::Array(items) => {
+            let list = PyList::empty(py);
+            for item in items {
+                list.append(json_to_py(py, item)).expect("append to fresh list");
+            }
+            list.into()
+        }
+        Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (k, v) in map {
+                dict.set_item(k, json_to_py(py, v)).expect("insert into fresh dict");
+            }
+            dict.into()
+        }
+    }
+}
 
 /// Python wrapper for PolicyValidator
 #[pyclass]
@@ -29,48 +120,35 @@ impl PyPolicyValidator {
         Ok(Self { validator })
     }
 
+    #[pyo3(signature = (action, input_data=None))]
     fn validate(
         &self,
+        py: Python,
         action: &PyDict,
         input_data: Option<&PyDict>,
-        py: Python,
     ) -> PyResult<PyObject> {
-        // Convert Python dicts to JSON using PyO3's built-in conversion
-        let action_json: serde_json::Value = action
-            .extract::<HashMap<String, serde_json::Value>>()
-            .map(|map| serde_json::to_value(map).unwrap_or_default())
-            .unwrap_or_default();
-
-        let input_json = if let Some(input) = input_data {
-            input
-                .extract::<HashMap<String, serde_json::Value>>()
-                .map(|map| serde_json::to_value(map).unwrap_or_default())
-                .unwrap_or_default()
-        } else {
-            serde_json::json!({})
+        let action_map: HashMap<String, serde_json::Value> =
+            serde_json::from_value(dict_to_json(action)).unwrap_or_default();
+        let input_map: HashMap<String, serde_json::Value> = match input_data {
+            Some(input) => serde_json::from_value(dict_to_json(input)).unwrap_or_default(),
+            None => HashMap::new(),
         };
 
-        // Convert to HashMap
-        let action_map: HashMap<String, serde_json::Value> = 
-            serde_json::from_value(action_json).unwrap_or_default();
-        let input_map: HashMap<String, serde_json::Value> = 
-            serde_json::from_value(input_json).unwrap_or_default();
-
-        // Validate (async, but we'll use block_on for now)
         let rt = tokio::runtime::Runtime::new().unwrap();
-        match rt.block_on(self.validator.validate(&action_map, &input_map)) {
-            Ok(result) => {
-                let result_dict = PyDict::new(py);
-                result_dict.set_item("allowed", result.allowed)?;
-                result_dict.set_item("reason", result.reason)?;
-                result_dict.set_item("rule", result.rule)?;
-                result_dict.set_item("needs_reasoning", result.needs_reasoning)?;
-                Ok(result_dict.into())
-            }
-            Err(e) => Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
+        let result = rt
+            .block_on(self.validator.validate(&action_map, &input_map))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
                 format!("Validation error: {}", e)
-            )),
-        }
+            ))?;
+        Ok(json_to_py(
+            py,
+            &serde_json::json!({
+                "allowed": result.allowed,
+                "reason": result.reason,
+                "rule": result.rule,
+                "needs_reasoning": result.needs_reasoning,
+            }),
+        ))
     }
 
     fn reload(&mut self) -> PyResult<()> {
@@ -90,6 +168,7 @@ pub struct PyImmutableLogger {
 
 #[pymethods]
 impl PyImmutableLogger {
+    #[pyo3(signature = (log_path, signing_key_path=None, rotate_size_mb=100))]
     #[new]
     fn new(
         log_path: String,
@@ -106,7 +185,7 @@ impl PyImmutableLogger {
         }).map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
             format!("Logger creation error: {}", e)
         ))?;
-        
+
         Ok(Self { logger })
     }
 
@@ -116,23 +195,10 @@ impl PyImmutableLogger {
         action: &PyDict,
         verdict: &PyDict,
         metadata: &PyDict,
-        py: Python,
     ) -> PyResult<()> {
-        // Convert Python dicts to JSON
-        let action_json: serde_json::Value = serde_json::to_value(
-            action.extract::<HashMap<String, serde_json::Value>>()
-                .unwrap_or_default()
-        ).unwrap_or_default();
-        
-        let verdict_json: serde_json::Value = serde_json::to_value(
-            verdict.extract::<HashMap<String, serde_json::Value>>()
-                .unwrap_or_default()
-        ).unwrap_or_default();
-        
-        let metadata_json: serde_json::Value = serde_json::to_value(
-            metadata.extract::<HashMap<String, serde_json::Value>>()
-                .unwrap_or_default()
-        ).unwrap_or_default();
+        let action_json = dict_to_json(action);
+        let verdict_json = dict_to_json(verdict);
+        let metadata_json = dict_to_json(metadata);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(self.logger.log(
@@ -158,6 +224,7 @@ pub struct PyCapabilityGate {
 
 #[pymethods]
 impl PyCapabilityGate {
+    #[pyo3(signature = (secret_key=None, ttl_seconds=300))]
     #[new]
     fn new(secret_key: Option<Vec<u8>>, ttl_seconds: u64) -> Self {
         Self {
@@ -170,12 +237,8 @@ impl PyCapabilityGate {
         action: String,
         resource: String,
         metadata: &PyDict,
-        py: Python,
     ) -> PyResult<String> {
-        let metadata_json: serde_json::Value = serde_json::to_value(
-            metadata.extract::<HashMap<String, serde_json::Value>>()
-                .unwrap_or_default()
-        ).unwrap_or_default();
+        let metadata_json = dict_to_json(metadata);
 
         self.gate.issue_capability(&action, &resource, &metadata_json)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
@@ -183,12 +246,13 @@ impl PyCapabilityGate {
             ))
     }
 
+    #[pyo3(signature = (token, expected_action=None, expected_resource=None))]
     fn validate_capability(
         &self,
+        py: Python,
         token: String,
         expected_action: Option<String>,
         expected_resource: Option<String>,
-        py: Python,
     ) -> PyResult<PyObject> {
         let result = self.gate.validate_capability(
             &token,
@@ -198,26 +262,15 @@ impl PyCapabilityGate {
             format!("Capability validation error: {}", e)
         ))?;
 
-        let result_dict = PyDict::new(py);
-        result_dict.set_item("valid", result.valid)?;
-        result_dict.set_item("reason", result.reason)?;
-        if let Some(payload) = result.payload {
-            let payload_dict = PyDict::new(py);
-            for (k, v) in payload.as_object().unwrap_or(&serde_json::Map::new()) {
-                // Convert JSON value to Python object (simplified)
-                let py_val = match v {
-                    serde_json::Value::String(s) => s.to_object(py),
-                    serde_json::Value::Number(n) => n.as_u64()
-                        .unwrap_or(0)
-                        .to_object(py),
-                    serde_json::Value::Bool(b) => b.to_object(py),
-                    _ => serde_json::json!(null).to_object(py),
-                };
-                payload_dict.set_item(k, py_val)?;
-            }
-            result_dict.set_item("payload", payload_dict)?;
-        }
-        Ok(result_dict.into())
+        let payload_json = result.payload.unwrap_or(serde_json::Value::Null);
+        Ok(json_to_py(
+            py,
+            &serde_json::json!({
+                "valid": result.valid,
+                "reason": result.reason,
+                "payload": payload_json,
+            }),
+        ))
     }
 }
 
@@ -229,4 +282,3 @@ fn guardian(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<PyCapabilityGate>()?;
     Ok(())
 }
-
