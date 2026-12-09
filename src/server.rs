@@ -232,6 +232,12 @@ pub struct ValidateResponse {
     pub device_id: String,
     pub confidence: f64,
     pub latency_ms: f64,
+    /// Short-lived capability token for the approved action. Present only
+    /// when the verdict is allowed and the request context asked for one
+    /// ("requires_capability": true); omitted otherwise so the common
+    /// response shape is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_token: Option<String>,
 }
 
 /// Health check response
@@ -548,6 +554,7 @@ async fn validate_action(
         device_id: result.device_id,
         confidence: result.confidence,
         latency_ms,
+        capability_token: result.capability_token,
     }))
 }
 
@@ -562,12 +569,17 @@ async fn validate_capability(
     let expected_action = request.get("action").and_then(|v| v.as_str());
     let expected_resource = request.get("resource").and_then(|v| v.as_str());
 
+    // An undecodable token is an invalid credential, not a server error:
+    // return 401 so callers can distinguish "bad token" (fix the token)
+    // from "server problem" (retry later). A well-formed token whose
+    // validation fails (expired, wrong action/resource claims) returns a
+    // 200 body with valid: false, handled below.
     let result = state.agent.validate_capability(
         token,
         expected_action,
         expected_resource,
     ).await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
     Ok(ResponseJson(serde_json::json!({
         "valid": result.valid,
@@ -683,6 +695,20 @@ async fn test_pii_detection(
 ) -> Result<ResponseJson<serde_json::Value>, StatusCode> {
     let detections = state.agent.test_pii_detection(&mut request).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Never echo unredacted values over HTTP, even to authorized callers:
+    // report what was found, where, and what it became. The redacted
+    // payload is returned alongside, which preserves the utility of the
+    // endpoint without turning it into a PII oracle.
+    let detections: Vec<serde_json::Value> = detections
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "pii_type": d.pii_type,
+                "field": d.field,
+                "redacted": d.redacted,
+            })
+        })
+        .collect();
     Ok(ResponseJson(serde_json::json!({
         "detections": detections,
         "redacted_data": request
@@ -1521,5 +1547,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(admin.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn test_validate_response_capability_token_shape() {
+        let response = ValidateResponse {
+            allowed: true,
+            reason: "ok".to_string(),
+            verdict_id: "v".to_string(),
+            device_id: "d".to_string(),
+            confidence: 1.0,
+            latency_ms: 1.0,
+            capability_token: None,
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert!(
+            json.get("capability_token").is_none(),
+            "token must be omitted from the response when none was issued"
+        );
+        let response = ValidateResponse {
+            capability_token: Some("tok".to_string()),
+            ..response
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["capability_token"], serde_json::json!("tok"));
+    }
+
+    #[tokio::test]
+    async fn test_pii_test_never_echoes_originals() {
+        let mut config = authenticated_config();
+        config.pii.enabled = true;
+        let (state, _agent) = test_state(config).await;
+        let app = create_router(state);
+        // /pii/* requires ReadLogs under rbac; the admin key has it.
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/pii/test",
+                Some("admin-key"),
+                Some(r#"{"note": "customer ssn 123-45-6789 on file"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(bytes.as_ref()).to_string();
+        assert!(
+            !text.contains("123-45-6789"),
+            "the /pii/test response must not contain the raw PII value"
+        );
+        assert!(
+            !text.contains("original"),
+            "the /pii/test response must not include the original field"
+        );
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let detections = body["detections"].as_array().unwrap();
+        assert!(!detections.is_empty(), "a detection must still be reported");
+        assert_eq!(detections[0]["redacted"].as_str().unwrap().contains("123-45-6789"), false);
+    }
+
+    #[tokio::test]
+    async fn test_capability_invalid_token_is_unauthorized_not_server_error() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/capability",
+                Some("admin-key"),
+                Some(r#"{"token": "not-a-jwt"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "an undecodable token is an invalid credential, not a 500"
+        );
     }
 }

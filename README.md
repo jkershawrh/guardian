@@ -272,9 +272,12 @@ Validate an action.
   "verdict_id": "abc123",
   "device_id": "def456",
   "confidence": 1.0,
-  "latency_ms": 2.5
+  "latency_ms": 2.5,
+  "capability_token": "eyJhbGciOiJIUzI1NiIs..."
 }
 ```
+
+`capability_token` is present only when the action is allowed **and** the request context set `"requires_capability": true`; it is a short-lived token (default TTL 300s) that can be checked with `POST /capability` before the action executes.
 
 ### `POST /validate/batch`
 
@@ -307,7 +310,7 @@ Validate multiple actions in batch (parallel processing).
 
 ### `POST /capability`
 
-Validate a capability token.
+Validate a capability token. Tokens are issued by `POST /validate` (see above). A malformed or expired token returns **401**; a well-formed token whose action/resource claims do not match returns **200** with `"valid": false`.
 
 **Request:**
 ```json
@@ -377,7 +380,7 @@ List all legal holds.
 Add a legal hold to preserve logs.
 
 #### `POST /pii/test`
-Test PII detection on sample data.
+Test PII detection on sample data. Returns detections (type, field, redacted value) plus the fully redacted payload; unredacted originals are never returned over HTTP.
 
 #### `GET /encryption/keys`
 Get encryption key information.
