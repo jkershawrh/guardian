@@ -620,7 +620,7 @@ curl http://localhost:8080/health | jq .metrics
 ## 📚 Additional Resources
 
 - [README.md](../README.md) - Main documentation
-- [COMPLIANCE_ROADMAP.md](../COMPLIANCE_ROADMAP.md) - Compliance features
+- [COMPLIANCE_ROADMAP.md](COMPLIANCE_ROADMAP.md) - Compliance features
 - [COMPLIANCE_AND_GOVERNANCE_ANALYSIS.md](../COMPLIANCE_AND_GOVERNANCE_ANALYSIS.md) - Compliance analysis
 - [INTEGRATION_ANALYSIS.md](../INTEGRATION_ANALYSIS.md) - Integration patterns
 
