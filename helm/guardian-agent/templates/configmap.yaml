@@ -27,6 +27,14 @@ data:
     
     # Log configuration
     log_path: {{ .Values.config.logging.logPath | quote }}
+
+    # Read the signing key provided by the chart's secret (see
+    # deployment.yaml: GUARDIAN_SIGNING_KEY). Without this key the agent
+    # would silently generate a fresh random signing key per pod, changing
+    # device_id on every restart and breaking log verification.
+    {{- if .Values.secrets.signingKey }}
+    signing_key_env: "GUARDIAN_SIGNING_KEY"
+    {{- end }}
     
     # LLM Reasoner
     {{- if .Values.config.reasoner.enabled }}

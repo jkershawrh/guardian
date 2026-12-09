@@ -26,10 +26,12 @@ async fn test_full_validation_workflow() {
 
     let result = agent.validate_action(&action, None, None).await.unwrap();
     
-    // Should allow (because policy says allow_all, but fallback denies by default)
-    // In practice with OPA, this would be allowed
-    assert!(!result.allowed || result.allowed); // Either is fine for now
-    assert!(!result.reason.is_empty());
+    // No OPA and no reachable reasoner: the fallback validator must DENY
+    // (fail-closed), never allow by accident.
+    assert!(!result.allowed, "without OPA/reasoner the verdict must be deny");
+    assert!(!result.reason.is_empty(), "every verdict must carry a reason");
+    assert!(!result.verdict_id.is_empty());
+    assert!(!result.device_id.is_empty());
 }
 
 #[tokio::test]
@@ -73,7 +75,35 @@ async fn test_pii_detection_integration() {
     });
 
     let detections = agent.test_pii_detection(&mut data).await.unwrap();
-    assert!(!detections.is_empty() || detections.is_empty()); // May or may not detect depending on config
+
+    // PII is enabled: an email and an SSN in plain string fields must both
+    // be detected.
+    assert!(!detections.is_empty(), "PII must be detected when pii.enabled=true");
+    let types: Vec<String> = detections.iter().map(|d| format!("{:?}", d.pii_type)).collect();
+    assert!(
+        types.iter().any(|t| t.contains("SSN")),
+        "the SSN must be detected, got: {:?}",
+        types
+    );
+    assert!(
+        types.iter().any(|t| t.contains("Email")),
+        "the email must be detected, got: {:?}",
+        types
+    );
+
+    // And the payload itself must be redacted, not just inspected.
+    let email = data.get("email").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        !email.contains('@'),
+        "the email must be redacted in the payload, still readable: {:?}",
+        email
+    );
+    let ssn = data.get("ssn").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        !ssn.contains("123-45-6789"),
+        "the SSN must be redacted in the payload, still readable: {:?}",
+        ssn
+    );
 }
 
 #[tokio::test]
@@ -90,10 +120,29 @@ async fn test_rbac_integration() {
 
     let agent = GuardianAgent::new(config).await.unwrap();
 
-    // Test permission check
+    // RBAC is enabled and this user does not exist: permission must be
+    // DENIED, not "some bool" - unknown users get nothing.
     let has_permission = agent.check_permission("test_user", guardian::Permission::ReadLogs).await;
-    // Should work (returns bool)
-    assert!(has_permission || !has_permission); // Either is fine
+    assert!(!has_permission, "an unknown user must be denied when rbac.enabled=true");
+
+    // A user with the Viewer role gets exactly the Viewer permission set:
+    // ReadLogsFiltered but not DeleteLogs.
+    let viewer = guardian::rbac::User {
+        user_id: "viewer".to_string(),
+        roles: vec![guardian::rbac::Role::Viewer],
+        permissions: Vec::new(),
+        mfa_enabled: false,
+        metadata: HashMap::new(),
+    };
+    agent.add_user(viewer).await.unwrap();
+    assert!(
+        agent.check_permission("viewer", guardian::Permission::ReadLogsFiltered).await,
+        "the Viewer role must include ReadLogsFiltered"
+    );
+    assert!(
+        !agent.check_permission("viewer", guardian::Permission::DeleteLogs).await,
+        "the Viewer role must not include DeleteLogs"
+    );
 }
 
 #[tokio::test]
@@ -144,8 +193,16 @@ async fn test_forensic_query() {
     };
 
     let result = agent.query_logs(&query).await;
-    // May fail if forensic engine not fully initialized, but structure should be valid
-    assert!(result.is_ok() || result.is_err()); // Either is acceptable
+
+    // The forensic engine exists but has no implementation yet: a query
+    // must succeed honestly with an empty result set, never fabricated
+    // entries and never an opaque error.
+    let query_result = result.expect("querying must be callable");
+    assert!(
+        query_result.entries.is_empty(),
+        "a fresh agent has no log entries to query"
+    );
+    assert_eq!(query_result.total, 0);
 }
 
 #[tokio::test]
@@ -193,14 +250,43 @@ async fn test_encryption_roundtrip() {
         ..Default::default()
     };
     config.encryption.enabled = true;
+    // Explicit writable key source: the default (/var/lib/guardian/keys)
+    // is not writable in a test environment - and since this session, an
+    // explicitly enabled encryption that cannot initialize is a fatal
+    // error rather than a silent downgrade to plaintext.
+    config.encryption.key_source = guardian::encryption::KeySource::Local {
+        path: temp_dir.path().join("keys/encryption_key"),
+    };
 
     let agent = GuardianAgent::new(config).await.unwrap();
 
-    // Test encryption/decryption
-    let test_data = b"test encryption data";
-    // Note: EncryptionManager methods are private, so we test through agent if available
-    // This is a placeholder test structure
-    assert!(true); // Encryption is initialized
+    // Run a validation so a signed-then-encrypted audit entry is written.
+    let mut action = HashMap::new();
+    action.insert(
+        "type".to_string(),
+        serde_json::Value::String("file_write".to_string()),
+    );
+    action.insert(
+        "resource".to_string(),
+        serde_json::Value::String("/tmp/encrypt-me.txt".to_string()),
+    );
+    let _ = agent.validate_action(&action, None, None).await.unwrap();
+
+    // The log file must exist and must NOT contain the action in
+    // plaintext: encryption-at-rest means the line is opaque ciphertext.
+    let contents = std::fs::read_to_string(&log_path)
+        .expect("the audit log line must have been written");
+    assert!(!contents.is_empty());
+    assert!(
+        !contents.contains("/tmp/encrypt-me.txt"),
+        "the action resource must not be recoverable from the encrypted log: {:?}",
+        contents
+    );
+    assert!(
+        !contents.contains("file_write"),
+        "the event payload must be encrypted at rest: {:?}",
+        contents
+    );
 }
 
 #[tokio::test]
@@ -245,7 +331,18 @@ async fn test_multi_tenant_isolation() {
     assert!(result2.is_ok());
 
     let tenants = agent.list_tenants().await;
-    assert!(tenants.len() >= 2);
+    // A fresh agent: exactly the two tenants just created, with distinct ids.
+    // (Note: tenant *definitions* are real; request-scoped isolation is not
+    // yet enforced - see the Features section.)
+    assert_eq!(tenants.len(), 2, "a fresh agent must list exactly the two created tenants");
+    let ids: Vec<&str> = tenants.iter().map(|t| t.tenant_id.as_str()).collect();
+    assert!(ids.contains(&"tenant1"));
+    assert!(ids.contains(&"tenant2"));
+    assert_ne!(
+        tenants.iter().find(|t| t.tenant_id == "tenant1").unwrap().encryption_key_id,
+        tenants.iter().find(|t| t.tenant_id == "tenant2").unwrap().encryption_key_id,
+        "tenant definitions must keep distinct key ids"
+    );
 }
 
 #[tokio::test]
@@ -318,8 +415,12 @@ async fn test_pii_detection_and_redaction() {
     let detections = agent.test_pii_detection(&mut data).await.unwrap();
     assert!(!detections.is_empty());
     
-    // Verify data was redacted
-    // The exact redaction depends on configuration, but data should be modified
-    assert!(data.get("email").is_some() || data.get("email").is_none());
+    // The email must be redacted in the payload itself (hash by default).
+    let email = data.get("email").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        !email.contains('@'),
+        "the email must be redacted, still readable: {:?}",
+        email
+    );
 }
 

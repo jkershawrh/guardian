@@ -14,7 +14,7 @@ This guide will help you get Guardian Agent up and running in 5 minutes.
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/GuardianAgent.git
+git clone https://github.com/jkershawrh/guardian.git
 cd GuardianAgent
 
 # Build (takes ~1 minute first time)
@@ -159,6 +159,6 @@ See the `examples/` directory for:
 ## Need Help?
 
 - **Documentation**: See `docs/` directory
-- **Issues**: [GitHub Issues](https://github.com/yourusername/GuardianAgent/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/yourusername/GuardianAgent/discussions)
+- **Issues**: [GitHub Issues](https://github.com/jkershawrh/guardian/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/jkershawrh/guardian/discussions)
 

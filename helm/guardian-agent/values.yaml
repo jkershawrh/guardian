@@ -9,7 +9,7 @@ global:
 # Image configuration
 image:
   registry: ghcr.io
-  repository: yourusername/guardian-agent
+  repository: jkershawrh/guardian
   tag: "0.2.0"
   pullPolicy: IfNotPresent
 

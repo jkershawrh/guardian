@@ -5,9 +5,9 @@ edition = "2021"
 authors = ["Guardian Agent Contributors"]
 description = "Lightweight safety coprocessor for AI workflows and infrastructure"
 license = "MIT"
-repository = "https://github.com/yourusername/GuardianAgent"
-homepage = "https://github.com/yourusername/GuardianAgent"
-documentation = "https://github.com/yourusername/GuardianAgent#readme"
+repository = "https://github.com/jkershawrh/guardian"
+homepage = "https://github.com/jkershawrh/guardian"
+documentation = "https://github.com/jkershawrh/guardian#readme"
 keywords = ["policy", "security", "opa", "ai", "safety", "audit"]
 categories = ["security", "web-programming", "api-bindings"]
 

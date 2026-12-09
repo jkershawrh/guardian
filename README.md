@@ -72,15 +72,15 @@ Guardian Agent is a **safety coprocessor** — a lightweight runtime that sits b
 - 👥 **RBAC for Log Access**: Role-based access control with audit logging (SOC 2, HIPAA, PCI-DSS, GDPR)
 
 #### Phase 2: Important Compliance
-- 📋 **Compliance Reporting**: Automated reports for SOC 2, HIPAA, GDPR, PCI-DSS, ISO 27001
-- ⚖️ **Legal Hold**: Litigation hold with log preservation (SOC 2, HIPAA, GDPR)
-- 🔎 **Forensic Capabilities**: Log querying, search, and timeline generation (SOC 2, HIPAA, PCI-DSS)
-- 🏢 **Multi-Tenancy Isolation**: Tenant isolation with separate configs and keys (SOC 2, HIPAA, GDPR)
+- 📋 **Compliance Reporting**: Framework requirement checklists (SOC 2, HIPAA, GDPR, PCI-DSS, ISO 27001). Reports are static checklists today; automated evidence collection is on the roadmap.
+- ⚖️ **Legal Hold**: Litigation hold with log preservation (SOC 2, HIPAA, GDPR) — holds are durable and survive restarts.
+- 🔎 **Forensic Capabilities**: API surface present; querying/search/timeline implementation is not yet built (see docs/NEXT_STEPS.md).
+- 🏢 **Multi-Tenancy**: Tenant definitions via API; request-scoped isolation and per-tenant keys are not yet enforced.
 
 #### Phase 3: Advanced Compliance
-- 🔗 **Chain of Custody**: RFC 3161 timestamping for tamper-proof evidence
-- 📊 **Regulatory Framework Mappings**: Gap analysis and requirement tracking
-- 📈 **Advanced Analytics**: Anomaly detection and compliance risk scoring
+- 🔗 **Chain of Custody**: Not yet implemented (requires an RFC 3161 timestamping authority).
+- 📊 **Regulatory Framework Mappings**: Not yet implemented.
+- 📈 **Advanced Analytics**: Not yet implemented.
 
 #### MCP (Model Context Protocol) Monitoring
 - 🔍 **MCP Protocol Monitoring**: Monitor all MCP communications between AI agents
@@ -101,7 +101,7 @@ Guardian Agent is a **safety coprocessor** — a lightweight runtime that sits b
 
 ```bash
 # Clone the repository
-git clone https://github.com/srex-dev/Guardian-Agent.git
+git clone https://github.com/jkershawrh/guardian.git
 cd Guardian-Agent
 
 # Build (takes ~1 minute first time)
@@ -1227,8 +1227,8 @@ MIT License - see [LICENSE](LICENSE) for details.
 ## 📞 Support
 
 - **Documentation**: This README and [docs/](docs/)
-- **Issues**: [GitHub Issues](https://github.com/srex-dev/Guardian-Agent/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/srex-dev/Guardian-Agent/discussions)
+- **Issues**: [GitHub Issues](https://github.com/jkershawrh/guardian/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/jkershawrh/guardian/discussions)
 
 ---
 

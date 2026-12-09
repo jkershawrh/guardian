@@ -86,8 +86,17 @@ impl GuardianAgent {
 
         let device_id = logger.get_device_id();
 
-        // Initialize capability gate
-        let capability_gate = Arc::new(CapabilityGate::new(None, 300));
+        // Initialize capability gate (TTL from config; only HS256 is implemented)
+        let capability_gate = Arc::new(CapabilityGate::new(
+            None,
+            config.capabilities.ttl_seconds,
+        ));
+        if config.capabilities.algorithm != "HS256" {
+            tracing::warn!(
+                "capabilities.algorithm {:?} was requested but only HS256 is implemented; using HS256",
+                config.capabilities.algorithm
+            );
+        }
 
         // Initialize metrics
         let metrics = Arc::new(MetricsCollector::new());
@@ -117,22 +126,14 @@ impl GuardianAgent {
             None
         };
 
-        // Phase 1: Initialize encryption manager
+        // Phase 1: Initialize encryption manager. When the operator enabled
+        // encryption, an initialization failure must be fatal: silently
+        // continuing would write plaintext logs the operator believes are
+        // encrypted at rest.
         let encryption_manager = if config.encryption.enabled {
-            // Async initialization
-            let enc_config = config.encryption.clone();
-            match EncryptionManager::new(enc_config).await {
-                Ok(manager) => Some(Arc::new(RwLock::new(manager))),
-                Err(_) => {
-                    // If encryption init fails, disable it
-                    let mut disabled = crate::EncryptionConfig::default();
-                    disabled.enabled = false;
-                    match EncryptionManager::new(disabled).await {
-                        Ok(manager) => Some(Arc::new(RwLock::new(manager))),
-                        Err(_) => None,
-                    }
-                }
-            }
+            Some(Arc::new(RwLock::new(
+                EncryptionManager::new(config.encryption.clone()).await?,
+            )))
         } else {
             None
         };

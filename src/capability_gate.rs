@@ -173,5 +173,36 @@ mod tests {
         
         assert!(!result.valid);
     }
+
+    /// The TTL given at construction must land in the token's exp claim
+    /// (the agent passes config.capabilities.ttl_seconds here; it was
+    /// previously hardcoded to 300 regardless of config).
+    #[test]
+    fn test_ttl_is_respected() {
+        use base64::Engine;
+        let gate = CapabilityGate::new(None, 7);
+        let token = gate
+            .issue_capability("file_write", "/tmp/test.txt", &serde_json::json!({}))
+            .unwrap();
+
+        // Decode without expiration validation to inspect the exp claim
+        // (jsonwebtoken serializes claims as URL-safe base64, no padding).
+        let token_part = token.split('.').nth(1).unwrap();
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token_part)
+            .unwrap();
+        let claims: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        let exp = claims["exp"].as_i64().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let delta = exp - now;
+        assert!(
+            (0..=8).contains(&delta),
+            "exp must be ~7s from now (the config TTL), got {}s",
+            delta
+        );
+    }
 }
 

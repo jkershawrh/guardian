@@ -91,7 +91,13 @@ impl ImmutableLogger {
         })
     }
 
-    /// Load or generate signing key
+    /// Load or generate signing key.
+    ///
+    /// A key file that exists but is not exactly 32 bytes is a hard error:
+    /// silently regenerating it would mint a new key that invalidates HMAC
+    /// verification of every previously signed log entry, turning a possibly
+    /// truncated write into an integrity break. Restore the original key or
+    /// deliberately remove the file instead.
     fn load_or_generate_key(key_path: &Path) -> GuardianResult<[u8; 32]> {
         if key_path.exists() {
             let key = std::fs::read(key_path)?;
@@ -100,6 +106,14 @@ impl ImmutableLogger {
                 key_array.copy_from_slice(&key);
                 return Ok(key_array);
             }
+            return Err(GuardianError::InternalError(format!(
+                "signing key file {} is {} bytes, expected 32. Refusing to regenerate: \
+                 a new key would break verification of previously signed log entries. \
+                 Restore the original key file, or archive the old logs and remove \
+                 the key file deliberately",
+                key_path.display(),
+                key.len()
+            )));
         }
 
         // Generate new key
@@ -279,6 +293,50 @@ mod tests {
             .unwrap();
         
         assert!(log_path.exists());
+    }
+
+    /// A corrupt (wrong-size) signing key file must be a hard error, never
+    /// silently regenerated: a fresh key would break HMAC verification of
+    /// every previously signed log entry.
+    #[tokio::test]
+    async fn test_corrupt_signing_key_file_is_rejected() {
+        let temp_dir = TempDir::new().unwrap();
+        let log_path = temp_dir.path().join("test.log");
+        let key_path = temp_dir.path().join("signing.key");
+        std::fs::write(&key_path, b"truncated").unwrap();
+
+        let outcome = ImmutableLogger::new(&log_path, Some(&key_path), 100).await;
+
+        let err_msg = match outcome {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a non-32-byte key file must be rejected"),
+        };
+        assert!(
+            err_msg.contains("Refusing to regenerate"),
+            "the error must explain the integrity reason, got: {}",
+            err_msg
+        );
+        // And the file must not have been touched.
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"truncated");
+    }
+
+    /// A valid 32-byte key file is loaded (not regenerated), so device_id
+    /// stays stable across restarts.
+    #[tokio::test]
+    async fn test_valid_signing_key_file_is_reused() {
+        let temp_dir = TempDir::new().unwrap();
+        let log_path = temp_dir.path().join("test.log");
+        let key_path = temp_dir.path().join("signing.key");
+
+        let first = ImmutableLogger::new(&log_path, Some(&key_path), 100).await.unwrap();
+        let device_id = first.get_device_id();
+        drop(first);
+
+        // "restart": the key file (32 bytes) must be loaded, so the device
+        // identity derived from it is stable.
+        let second = ImmutableLogger::new(&log_path, Some(&key_path), 100).await.unwrap();
+        assert_eq!(second.get_device_id(), device_id);
+        assert_eq!(std::fs::read(&key_path).unwrap().len(), 32);
     }
 }
 

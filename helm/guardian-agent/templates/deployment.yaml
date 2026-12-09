@@ -74,9 +74,11 @@ spec:
           readOnly: true
         - name: logs
           mountPath: /var/lib/guardian
+        {{- if or .Values.secrets.signingKey .Values.secrets.encryptionKey }}
         - name: keys
           mountPath: /var/lib/guardian/keys
           readOnly: false
+        {{- end }}
       volumes:
       - name: config
         configMap:
@@ -91,10 +93,12 @@ spec:
         {{- else }}
         emptyDir: {}
         {{- end }}
+      {{- if or .Values.secrets.signingKey .Values.secrets.encryptionKey }}
       - name: keys
         secret:
           secretName: {{ include "guardian-agent.fullname" . }}-secrets
           defaultMode: 0600
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

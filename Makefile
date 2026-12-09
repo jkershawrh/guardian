@@ -24,7 +24,7 @@ clean:
 
 # Run server
 run: build-release
-	./target/release/guardian
+	./target/release/guardian-server
 
 # Build Docker image
 docker-build:
