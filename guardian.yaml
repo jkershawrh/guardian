@@ -98,11 +98,31 @@ encryption:
   encrypt_archived: true
   encrypt_rotated: true
 
-# Phase 1: RBAC configuration
+# RBAC: when enabled together with auth, permissions are enforced per route -
+# ManageRBAC on /rbac* and /tenants*, ManageRetention on /retention*,
+# /legal-hold/* and /admin/backup*, ManageEncryption on /encryption*,
+# ManagePolicies on /policies/reload and /mcp/config*, ReadLogs on /pii/* and
+# /admin/audit, ReadLogsFiltered on /forensics*, /analytics*, /regulatory* and
+# /chain-of-custody*, ExportLogs on /compliance*. Validation routes stay open
+# to any authenticated caller. Denials are recorded in the admin audit log as
+# "rbac_denied".
 rbac:
   enabled: false
   audit_access: true
   users: {}
+  # users:
+  #   admin:
+  #     user_id: admin
+  #     roles: [Admin]
+  #     permissions: []
+  #     mfa_enabled: false
+  #     metadata: {}
+  #   viewer:
+  #     user_id: viewer
+  #     roles: [Viewer]
+  #     permissions: []
+  #     mfa_enabled: false
+  #     metadata: {}
   role_permissions:
     Admin:
       - "ReadLogs"
@@ -126,12 +146,19 @@ rbac:
     Viewer:
       - "ReadLogsFiltered"
 
-# API authentication (when enabled, all endpoints except public_paths require JWT or API key)
+# API authentication (when enabled, all endpoints except public_paths require
+# JWT or API key). Keep disabled only on loopback or behind an authenticating
+# reverse proxy - the server logs a startup warning while it is off.
 auth:
   enabled: false
   # JWT secret for validating Bearer tokens (use env GUARDIAN_JWT_SECRET in production)
   jwt_secret: null
-  # Static API keys: key -> user_id for service-to-service auth
+  # Static API keys: key -> user_id for service-to-service auth. The user_id
+  # must exist under rbac.users below to receive any role; an undeclared
+  # user_id can use /validate but is denied admin routes.
+  # api_keys:
+  #   "change-me-long-random-key": "admin"
+  #   "another-long-random-key": "viewer"
   api_keys: {}
   # Paths that do not require authentication
   public_paths:

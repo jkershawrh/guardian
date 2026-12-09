@@ -23,6 +23,7 @@ use crate::{
         RateLimitStore, LockoutStore, SessionStore, client_key_from_request,
         validate_id, validate_framework, MAX_ID_LEN,
     },
+    rbac::Permission,
     config::{AuthConfig, TlsConfig, RateLimitConfig, CorsConfig},
 };
 #[cfg(feature = "mfa")]
@@ -116,6 +117,102 @@ pub async fn rate_limit_middleware(
         axum::http::HeaderValue::from_str(&remaining.to_string()).unwrap_or_else(|_| axum::http::HeaderValue::from_static("99")),
     );
     Ok(response)
+}
+
+/// Map a request path to the permission required to call it.
+///
+/// Routes returning `None` are available to any authenticated caller (the
+/// validation API, metrics, MFA self-service) or, when authentication is
+/// disabled, to everyone. Routes returning `Some(permission)` are enforced
+/// per route by `rbac_middleware` once `auth.enabled` and `rbac.enabled`
+/// are both set.
+///
+/// Grouping rationale: RBAC/user and tenant management is administrative
+/// (ManageRBAC); retention, legal holds and backups are data lifecycle
+/// (ManageRetention); key and encryption settings are ManageEncryption;
+/// policy reload and MCP policy config are ManagePolicies; the PII test
+/// endpoint returns unredacted values and the admin audit trail exposes
+/// privileged activity, so both require an unfiltered log read (ReadLogs);
+/// forensics, chain-of-custody, analytics and regulatory endpoints read
+/// log-derived data (ReadLogsFiltered); compliance report generation is
+/// ExportLogs.
+fn required_permission(path: &str) -> Option<Permission> {
+    match path {
+        p if p.starts_with("/rbac") => Some(Permission::ManageRBAC),
+        p if p.starts_with("/tenants") => Some(Permission::ManageRBAC),
+        p if p.starts_with("/retention") => Some(Permission::ManageRetention),
+        p if p.starts_with("/legal-hold") => Some(Permission::ManageRetention),
+        p if p.starts_with("/admin/backup") => Some(Permission::ManageRetention),
+        p if p.starts_with("/encryption") => Some(Permission::ManageEncryption),
+        "/policies/reload" => Some(Permission::ManagePolicies),
+        p if p.starts_with("/mcp/config") => Some(Permission::ManagePolicies),
+        p if p.starts_with("/pii") => Some(Permission::ReadLogs),
+        p if p.starts_with("/admin/audit") => Some(Permission::ReadLogs),
+        p if p.starts_with("/forensics") => Some(Permission::ReadLogsFiltered),
+        p if p.starts_with("/chain-of-custody") => Some(Permission::ReadLogsFiltered),
+        p if p.starts_with("/analytics") => Some(Permission::ReadLogsFiltered),
+        p if p.starts_with("/regulatory") => Some(Permission::ReadLogsFiltered),
+        p if p.starts_with("/compliance") => Some(Permission::ExportLogs),
+        _ => None,
+    }
+}
+
+/// Authorization middleware: enforces per-route RBAC permissions.
+///
+/// Must run *inside* `auth_middleware` (applied before it in the layer
+/// stack, so auth executes first), because it authorizes the `AuthUser`
+/// that authentication established. When authentication is disabled there
+/// is no principal to authorize, so it allows every request through and
+/// `main.rs` warns loudly at startup instead. When RBAC is disabled
+/// (`rbac.enabled=false`), `GuardianAgent::check_permission` allows all
+/// authenticated callers, preserving the documented authentication-only
+/// posture.
+pub async fn rbac_middleware(
+    State(state): State<ServerState>,
+    request: Request,
+    next: middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    if !state.auth_config.enabled {
+        return Ok(next.run(request).await);
+    }
+    let path = request.uri().path().to_string();
+    let Some(permission) = required_permission(&path) else {
+        return Ok(next.run(request).await);
+    };
+    let user_id = request
+        .extensions()
+        .get::<AuthUser>()
+        .map(|user| user.user_id.clone());
+    let Some(user_id) = user_id else {
+        // Protected route with auth enabled but no authenticated principal:
+        // the auth middleware only sets AuthUser on success, so this is
+        // unreachable in practice; deny defensively.
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if state.agent.check_permission(&user_id, permission).await {
+        Ok(next.run(request).await)
+    } else {
+        state
+            .agent
+            .record_audit(
+                &user_id,
+                "rbac_denied",
+                "permission",
+                &path,
+                false,
+                Some(serde_json::json!({
+                    "permission": format!("{:?}", permission),
+                })),
+            )
+            .await;
+        tracing::warn!(
+            "rbac: denied {} on {} for user {}",
+            format!("{:?}", permission),
+            path,
+            user_id
+        );
+        Err(StatusCode::FORBIDDEN)
+    }
 }
 
 /// Action validation request
@@ -368,6 +465,10 @@ pub fn create_router(state: ServerState) -> Router {
         .route("/auth/mfa/disable", post(mfa_disable));
 
     let protected_routes = protected_routes
+        // rbac_middleware is added first so it runs INSIDE auth_middleware
+        // (later layers wrap outer): auth identifies the user, rbac then
+        // authorizes the identified user per route.
+        .layer(middleware::from_fn_with_state(state.clone(), rbac_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     let app = public_routes
@@ -1181,4 +1282,244 @@ async fn shutdown_signal() {
     tokio::signal::ctrl_c()
         .await
         .expect("failed to install Ctrl+C handler");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GuardianConfig;
+    use crate::rbac::{Role, User};
+    use std::collections::HashMap;
+    use tower::util::ServiceExt;
+
+    /// Minimal authorization matrix for the route/permission mapping.
+    #[test]
+    fn test_required_permission_mapping() {
+        // Administrative surfaces
+        assert_eq!(required_permission("/rbac/users"), Some(Permission::ManageRBAC));
+        assert_eq!(required_permission("/rbac/users/some-id"), Some(Permission::ManageRBAC));
+        assert_eq!(required_permission("/rbac/access-log"), Some(Permission::ManageRBAC));
+        assert_eq!(required_permission("/tenants"), Some(Permission::ManageRBAC));
+        // Data lifecycle
+        assert_eq!(required_permission("/retention/policies"), Some(Permission::ManageRetention));
+        assert_eq!(required_permission("/legal-hold/holds"), Some(Permission::ManageRetention));
+        assert_eq!(required_permission("/admin/backup"), Some(Permission::ManageRetention));
+        assert_eq!(required_permission("/admin/backup/status"), Some(Permission::ManageRetention));
+        // Keys and policy
+        assert_eq!(required_permission("/encryption/rotate"), Some(Permission::ManageEncryption));
+        assert_eq!(required_permission("/policies/reload"), Some(Permission::ManagePolicies));
+        assert_eq!(required_permission("/mcp/config"), Some(Permission::ManagePolicies));
+        // Reads of unredacted / privileged data
+        assert_eq!(required_permission("/pii/test"), Some(Permission::ReadLogs));
+        assert_eq!(required_permission("/admin/audit"), Some(Permission::ReadLogs));
+        // Log-derived reads and reports
+        assert_eq!(required_permission("/forensics/query"), Some(Permission::ReadLogsFiltered));
+        assert_eq!(required_permission("/analytics/anomalies"), Some(Permission::ReadLogsFiltered));
+        assert_eq!(required_permission("/compliance/reports"), Some(Permission::ExportLogs));
+        // Open to any authenticated caller
+        assert_eq!(required_permission("/validate"), None);
+        assert_eq!(required_permission("/capability"), None);
+        assert_eq!(required_permission("/metrics"), None);
+        assert_eq!(required_permission("/mcp/stats"), None);
+        assert_eq!(required_permission("/auth/mfa/setup"), None);
+    }
+
+    fn test_user(user_id: &str, role: Role) -> User {
+        User {
+            user_id: user_id.to_string(),
+            roles: vec![role],
+            permissions: Vec::new(),
+            mfa_enabled: false,
+            metadata: HashMap::new(),
+        }
+    }
+
+    async fn test_state(config: GuardianConfig) -> (ServerState, std::sync::Arc<GuardianAgent>) {
+        let agent = std::sync::Arc::new(GuardianAgent::new(config.clone()).await.unwrap());
+        let state = ServerState {
+            agent: agent.clone(),
+            auth_config: config.auth.clone(),
+            tls_config: config.tls.clone(),
+            rate_limit_config: config.rate_limiting.clone(),
+            rate_limit_store: std::sync::Arc::new(RateLimitStore::new(1000, 1000.0)),
+            lockout_store: std::sync::Arc::new(LockoutStore::new(5, 15)),
+            session_store: std::sync::Arc::new(SessionStore::new(60, 10)),
+            cors_config: config.cors.clone(),
+            #[cfg(feature = "mfa")]
+            mfa_store: None,
+            backup_manager: None,
+            last_backup_result: std::sync::Arc::new(RwLock::new(None)),
+        };
+        (state, agent)
+    }
+
+    fn authenticated_config() -> GuardianConfig {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let unique = format!(
+            "guardian-rbac-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let base = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut config = GuardianConfig::default();
+        config.log_path = base.join("log.jsonl");
+        config.auth.enabled = true;
+        config.auth.api_keys.insert("admin-key".to_string(), "admin".to_string());
+        config.auth.api_keys.insert("viewer-key".to_string(), "viewer".to_string());
+        config.rbac.enabled = true;
+        config.rbac
+            .users
+            .insert("admin".to_string(), test_user("admin", Role::Admin));
+        config.rbac
+            .users
+            .insert("viewer".to_string(), test_user("viewer", Role::Viewer));
+        config
+    }
+
+    fn request(method: &str, uri: &str, api_key: Option<&str>, body: Option<&str>) -> Request {
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(key) = api_key {
+            builder = builder.header("x-api-key", key);
+        }
+        let body = body
+            .map(|b| axum::body::Body::from(b.to_string()))
+            .unwrap_or_else(axum::body::Body::empty);
+        builder
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap()
+    }
+
+    const NEW_USER_BODY: &str = r#"{
+        "user_id": "newuser",
+        "roles": ["Auditor"],
+        "permissions": [],
+        "mfa_enabled": false,
+        "metadata": {}
+    }"#;
+
+    #[tokio::test]
+    async fn test_admin_route_requires_authentication() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        let response = app
+            .oneshot(request("POST", "/rbac/users", None, Some(NEW_USER_BODY)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_viewer_denied_on_admin_route() {
+        let (state, agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        let response = app
+            .oneshot(request("POST", "/rbac/users", Some("viewer-key"), Some(NEW_USER_BODY)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // The denial is recorded in the admin audit trail.
+        let filter = crate::AuditFilter {
+            operation: Some("rbac_denied".to_string()),
+            ..Default::default()
+        };
+        let entries = agent.get_audit_entries(&filter).await;
+        assert!(!entries.is_empty(), "rbac denial must be audited");
+    }
+
+    #[tokio::test]
+    async fn test_admin_allowed_on_admin_route() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        let response = app
+            .oneshot(request("POST", "/rbac/users", Some("admin-key"), Some(NEW_USER_BODY)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_validation_open_to_authenticated_viewer() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        // The validation API is the product surface: any authenticated
+        // caller may use it regardless of role (it still DENIES the action
+        // without OPA/reasoner - fail-safe - but it is reachable).
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/validate",
+                Some("viewer-key"),
+                Some(r#"{"action": {"type": "file_write", "resource": "/tmp/x.txt"}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().as_ref()).unwrap();
+        assert_eq!(body["allowed"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn test_public_health_neither_auth_nor_rbac() {
+        let (state, _agent) = test_state(authenticated_config()).await;
+        let app = create_router(state);
+        let response = app
+            .oneshot(request("GET", "/health", None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_rbac_disabled_degrades_to_authentication_only() {
+        let mut config = authenticated_config();
+        config.rbac.enabled = false;
+        config.rbac.users.clear();
+        let (state, _agent) = test_state(config).await;
+        let app = create_router(state);
+        // Auth on, RBAC off: the middleware must not deny (no 401/403). The
+        // underlying handler reports its own error because the RBAC
+        // subsystem is off ("RBAC not enabled" -> 500), which is honest
+        // degradation: authorization is not the blocker. main.rs warns at
+        // startup about this posture.
+        let response = app
+            .oneshot(request("POST", "/rbac/users", Some("viewer-key"), Some(NEW_USER_BODY)))
+            .await
+            .unwrap();
+        let status = response.status();
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+        assert_ne!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_unknown_user_gets_validation_only_access() {
+        // A service key mapping to a user with no RBAC entry: the validation
+        // API works, admin routes are denied.
+        let mut config = authenticated_config();
+        config
+            .auth
+            .api_keys
+            .insert("service-key".to_string(), "undeclared-service".to_string());
+        let (state, _agent) = test_state(config).await;
+        let app = create_router(state);
+        let validate = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/validate",
+                Some("service-key"),
+                Some(r#"{"action": {"type": "file_write", "resource": "/tmp/x.txt"}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(validate.status(), StatusCode::OK);
+        let admin = app
+            .oneshot(request("POST", "/rbac/users", Some("service-key"), Some(NEW_USER_BODY)))
+            .await
+            .unwrap();
+        assert_eq!(admin.status(), StatusCode::FORBIDDEN);
+    }
 }

@@ -70,6 +70,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .init();
     }
 
+    // Configuration posture warnings: the safe-for-development defaults are
+    // auth off / rbac off, but they must at least be loud.
+    if !config.auth.enabled {
+        tracing::warn!(
+            "API authentication is disabled (auth.enabled=false): every endpoint, \
+             including admin, retention and RBAC routes, is open to any network \
+             peer. Safe only on loopback or behind an authenticating reverse \
+             proxy. Enable auth (api_keys or jwt_secret) and rbac for per-route \
+             role enforcement"
+        );
+    } else if !config.rbac.enabled {
+        tracing::warn!(
+            "Authentication is enabled but RBAC is disabled (rbac.enabled=false): \
+             any authenticated user can call every endpoint. Set \
+             rbac.enabled=true for per-route role enforcement"
+        );
+    }
+
     // Rate limit config and store (from config before agent consumes it)
     let rate_limit_config = config.rate_limiting.clone();
     let rate_limit_store = Arc::new(RateLimitStore::new(

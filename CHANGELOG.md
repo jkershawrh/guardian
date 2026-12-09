@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Per-route RBAC enforcement (planned)
 - Durable audit log option (planned)
 - HTTP-level load test in CI (planned)
+
+### Added
+
+- **Per-route RBAC enforcement:** with `auth.enabled` and `rbac.enabled` both set, permissions are enforced per route by a new authorization middleware that runs inside the authentication layer: `ManageRBAC` on `/rbac*`/`/tenants*`, `ManageRetention` on `/retention*`/`/legal-hold*`/`/admin/backup*`, `ManageEncryption` on `/encryption*`, `ManagePolicies` on `/policies/reload`/`/mcp/config*`, `ReadLogs` on `/pii*`/`/admin/audit`, `ReadLogsFiltered` on `/forensics*`/`/analytics*`/`/regulatory*`/`/chain-of-custody*`, `ExportLogs` on `/compliance*`. The validation API stays open to any authenticated caller; an `api_keys` entry pointing at a user with no `rbac.users` record gets validation-only access. Denials are audited as `rbac_denied` and logged. `guardian-server` now warns loudly at startup while authentication is disabled, and when authentication is enabled without RBAC. Defaults are unchanged (both off) so existing deployments keep working; flip both on for the enforced posture.
 
 ### Fixed
 
