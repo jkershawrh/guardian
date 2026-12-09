@@ -70,17 +70,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .init();
     }
 
-    // Configuration posture warnings: the safe-for-development defaults are
-    // auth off / rbac off, but they must at least be loud.
+    // Configuration posture warnings: secure-by-default since 0.3.0 - the
+    // default has authentication ON. Opting out is allowed but is loud.
     if !config.auth.enabled {
         tracing::warn!(
-            "API authentication is disabled (auth.enabled=false): every endpoint, \
+            "API authentication is OPTED OUT (auth.enabled=false): every endpoint, \
              including admin, retention and RBAC routes, is open to any network \
              peer. Safe only on loopback or behind an authenticating reverse \
              proxy. Enable auth (api_keys or jwt_secret) and rbac for per-route \
              role enforcement"
         );
-    } else if !config.rbac.enabled {
+    } else if config.auth.api_keys.is_empty() && config.auth.jwt_secret.is_none() {
+        tracing::warn!(
+            "API authentication is enabled but no api_keys and no jwt_secret are \
+             configured: clients cannot authenticate - every non-public route \
+             will return 401 until credentials are configured"
+        );
+    }
+    if config.auth.enabled && !config.rbac.enabled {
         tracing::warn!(
             "Authentication is enabled but RBAC is disabled (rbac.enabled=false): \
              any authenticated user can call every endpoint. Set \

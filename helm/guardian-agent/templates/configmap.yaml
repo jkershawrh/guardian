@@ -97,6 +97,21 @@ data:
       encrypt_archived: {{ .Values.config.encryption.encryptArchived }}
       encrypt_rotated: {{ .Values.config.encryption.encryptRotated }}
     
+    # API authentication (secure by default since 0.3.0; the chart default
+    # is the explicit opt-out so installs keep working - the server warns)
+    auth:
+      enabled: {{ .Values.auth.enabled }}
+      {{- if .Values.auth.jwtSecret }}
+      jwt_secret: {{ .Values.auth.jwtSecret | quote }}
+      {{- else }}
+      jwt_secret: null
+      {{- end }}
+      {{- with .Values.auth.apiKeys }}
+      api_keys:
+        {{- toYaml . | nindent 8 }}
+      {{- else }}
+      api_keys: {}
+      {{- end }}
     # Phase 1: RBAC
     rbac:
       enabled: {{ .Values.config.rbac.enabled }}

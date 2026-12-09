@@ -1903,6 +1903,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_secure_default_rejects_unauthenticated_calls() {
+        // Since 0.3.0 the code default authenticates: GuardianConfig::default()
+        // has auth.enabled=true. With no credentials configured, every
+        // non-public route must 401 until api_keys or a jwt_secret is set;
+        // health endpoints stay public.
+        let mut config = GuardianConfig::default();
+        let dir = tempfile::TempDir::new().unwrap();
+        config.log_path = dir.path().join("log.jsonl");
+        assert!(config.auth.enabled, "the default must authenticate (0.3.0+)");
+        assert!(config.auth.api_keys.is_empty());
+
+        let (state, _agent) = test_state(config).await;
+        let app = create_router(state);
+
+        let unauth = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/validate",
+                None,
+                Some(r#"{"action": {"type": "file_write", "resource": "/tmp/x.txt"}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "secure default: /validate must reject unauthenticated callers"
+        );
+
+        let health = app
+            .oneshot(request("GET", "/health", None, None))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK, "health stays public");
+    }
+
+    #[tokio::test]
     async fn test_metrics_endpoint_is_prometheus_text() {
         let (state, _agent) = test_state(authenticated_config()).await;
         let app = create_router(state);

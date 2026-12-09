@@ -281,7 +281,12 @@ impl Default for TlsConfig {
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            // Secure by default since 0.3.0: a Guardian server started with
+            // no configuration at all refuses unauthenticated calls on
+            // everything except the health endpoints. Deployments opt out
+            // explicitly (auth.enabled=false in config) and receive a loud
+            // startup warning when they do.
+            enabled: true,
             jwt_secret: None,
             api_keys: std::collections::HashMap::new(),
             public_paths: vec!["/health".to_string(), "/health/live".to_string(), "/health/ready".to_string()],

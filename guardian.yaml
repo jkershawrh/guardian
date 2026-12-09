@@ -152,9 +152,12 @@ rbac:
     Viewer:
       - "ReadLogsFiltered"
 
-# API authentication (when enabled, all endpoints except public_paths require
-# JWT or API key). Keep disabled only on loopback or behind an authenticating
-# reverse proxy - the server logs a startup warning while it is off.
+# API authentication. SECURE BY DEFAULT since 0.3.0: a config without this
+# section authenticates (and, with no credentials configured, answers 401 on
+# everything except public_paths). This file explicitly OPTS OUT so the
+# local quick start works unchanged - the server logs a loud warning about
+# it at startup. For production: set enabled: true and configure api_keys
+# (or a jwt_secret), plus rbac for per-route role enforcement.
 auth:
   enabled: false
   # JWT secret for validating Bearer tokens (use env GUARDIAN_JWT_SECRET in production)

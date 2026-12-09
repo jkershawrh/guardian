@@ -19,8 +19,9 @@ A lightweight, high-performance safety coprocessor for AI workflows and infrastr
 
 **Currently in beta.** Suitable for evaluation, development, and non-critical deployments.
 
+- **Authentication is ON by default since 0.3.0** — a server with no configuration rejects unauthenticated calls everywhere except `/health*`. The shipped `guardian.yaml` opts out explicitly for the quick start (with a loud startup warning); production should configure `auth.api_keys` (or a JWT secret) and enable `rbac` for per-route role enforcement.
 - **Production:** Use behind a **reverse proxy** (nginx, Caddy, Traefik) for TLS (HTTPS). Native TLS is not yet implemented; the server runs HTTP only.
-- **Limitations:** Authentication (`auth.enabled`) and per-route RBAC (`rbac.enabled`) default to off for development and produce a loud startup warning until enabled; with both on, roles are enforced per route and denials land in the admin audit log (see the Configuration section). Legal holds, MFA secrets, the admin audit journal and runtime-added RBAC users persist to the state directory (`state_dir`, default `/var/lib/guardian/state`); native TLS is still not built, so use a reverse proxy for HTTPS. See [docs/FULL_SYSTEM_ANALYSIS.md](docs/FULL_SYSTEM_ANALYSIS.md) for a full analysis and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment guidance.
+- **Limitations:** Authentication defaults to **on** since 0.3.0; the shipped config opts out explicitly for the quick start and the server warns about it at startup. Per-route RBAC (`rbac.enabled`) still defaults to off; with both on, roles are enforced per route and denials land in the admin audit log (see the Configuration section). Legal holds, MFA secrets, the admin audit journal and runtime-added RBAC users persist to the state directory (`state_dir`, default `/var/lib/guardian/state`); native TLS is still not built, so use a reverse proxy for HTTPS. See [docs/FULL_SYSTEM_ANALYSIS.md](docs/FULL_SYSTEM_ANALYSIS.md) for a full analysis and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment guidance.
 
 ## 🎯 What Is Guardian Agent?
 

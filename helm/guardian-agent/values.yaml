@@ -252,6 +252,15 @@ secrets:
   signingKey: ""
   encryptionKey: ""
 
+# API authentication. Renders the guardian auth config. The shipped default
+# mirrors the quick-start config (explicit opt-out + warning at startup);
+# enable it and provide api_keys users (map of key -> user_id) for secured
+# installs. The user_id must exist under rbac.users to receive any role.
+auth:
+  enabled: false
+  apiKeys: {}
+  # jwtSecret: ""          # alternative to api_keys; prefer env GUARDIAN_JWT_SECRET
+
 # Network policy
 networkPolicy:
   enabled: false
