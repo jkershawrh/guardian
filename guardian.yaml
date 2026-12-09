@@ -6,8 +6,8 @@ policies:
   - "mask pii fields before log write"
   - "require human review for model retrain"
 
-# Paths to Rego policy files
-policy_paths:
+# Paths to Rego policy files (evaluated by the OPA server; see opa_url below)
+policy_paths: []
   # - "./policies/base.rego"
   # - "./policies/security.rego"
 
@@ -24,12 +24,20 @@ capabilities:
   # secret_key: auto-generated if not provided
   algorithm: "HS256"
 
-# Immutable logging configuration
+# Audit log file (append-only, HMAC-signed JSONL). Parent directory must exist.
+log_path: "/var/lib/guardian/log.jsonl"
+
+# Signing key for the audit log. If neither is set, a key is auto-generated
+# at a default path and used for the life of the process.
+# signing_key_path: "/var/lib/guardian/keys/log_signing_key"
+# Environment variable carrying the signing key (hex or base64, 32 bytes).
+# Preferred over signing_key_path in production.
+# signing_key_env: "GUARDIAN_SIGNING_KEY"
+
+# Structured (tracing) log level and format: error, warn, info, debug, trace
 logging:
-  log_path: "/var/lib/guardian/log.jsonl"
-  # signing_key_path: auto-generated if not provided
-  # signing_key_env: "GUARDIAN_SIGNING_KEY"  # Prefer env (hex/base64 32 bytes) in production
-  rotate_size_mb: 100
+  level: "info"
+  json_format: false
 
 # Optional: Audit collector URL for remote logging
 # audit_collector_url: "http://localhost:9090/api/v1/audit"
@@ -39,31 +47,24 @@ logging:
 
 # Performance optimizations
 cache:
-  enable: true
+  enabled: true
   ttl_seconds: 300
   max_size: 1000
 
-# Hot reload configuration
-enable_hot_reload: true
+# Hot reload is not implemented yet: POST /policies/reload resets the policy
+# bundle but does not re-read files (see docs/NEXT_STEPS.md). No config key.
 
-# Rate limiting configuration
-enable_rate_limiting: false
-rate_limits:
-  # Per-action limits
-  "action:file_write":
-    capacity: 100
-    refill_rate: 10  # requests per second
-  "action:llm_inference":
-    capacity: 50
-    refill_rate: 5
-  # Per-user limits (default)
-  "user:default":
-    capacity: 1000
-    refill_rate: 100
+# Rate limiting (token bucket, keyed per client IP; defaults with the
+# X-Forwarded-For caveats documented in docs/FULL_SYSTEM_ANALYSIS.md)
+rate_limiting:
+  enabled: false
+  default_capacity: 100       # burst size (requests)
+  default_refill_rate: 10.0   # sustained requests per second
 
 # Phase 1: Retention configuration
 retention:
   enabled: false
+  per_event_policies: {}
   default_policy:
     retention_days: 90
     archive_after_days: 30
@@ -89,9 +90,10 @@ pii:
 encryption:
   enabled: false
   algorithm: "Aes256Gcm"
-  key_source:
-    Local:
-      path: "/var/lib/guardian/keys/encryption_key"
+  # Enum values use serde_yaml's tagged form: !Local, !Env, !HashiCorpVault,
+  # !AWSKMS, !AzureKeyVault (AWS KMS and Azure are not implemented yet).
+  key_source: !Local
+    path: "/var/lib/guardian/keys/encryption_key"
   key_rotation_days: 90
   encrypt_archived: true
   encrypt_rotated: true
@@ -174,4 +176,4 @@ mcp:
   blocked_resource_patterns:
     - "^file:///etc/.*$"
     - "^file:///root/.*$"
-    - "^file://.*/\.(env|key|pem)$"
+    - '^file://.*/\.(env|key|pem)$'

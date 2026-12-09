@@ -27,8 +27,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load configuration first (needed for log level and format)
     let config_path = std::env::var("GUARDIAN_CONFIG")
         .unwrap_or_else(|_| "guardian.yaml".to_string());
-    let config = GuardianConfig::from_file(&PathBuf::from(config_path))
-        .unwrap_or_else(|_| GuardianConfig::default());
+    let config_path_buf = PathBuf::from(&config_path);
+    let explicit_config = std::env::var("GUARDIAN_CONFIG").is_ok();
+    let config = if config_path_buf.exists() {
+        // A config file is present (or was explicitly requested): a parse
+        // failure must be fatal. Silently falling back to defaults would
+        // disable every configured compliance feature without any signal.
+        GuardianConfig::from_file(&config_path_buf).unwrap_or_else(|e| {
+            eprintln!("guardian-server: config file '{config_path}' failed to load: {e}");
+            eprintln!(
+                "guardian-server: refusing to fall back to defaults; fix the file or unset GUARDIAN_CONFIG"
+            );
+            std::process::exit(2);
+        })
+    } else if explicit_config {
+        eprintln!(
+            "guardian-server: GUARDIAN_CONFIG points to '{config_path}', which does not exist"
+        );
+        std::process::exit(2);
+    } else {
+        // No explicit config and no ./guardian.yaml in the working directory:
+        // documented defaults. Logging is not initialized yet, so use stderr.
+        eprintln!(
+            "guardian-server: no config file at '{config_path}'; running with built-in defaults"
+        );
+        GuardianConfig::default()
+    };
 
     // Initialize tracing with configurable level and JSON format
     let env_filter = EnvFilter::try_from_default_env()

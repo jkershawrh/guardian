@@ -146,19 +146,23 @@ curl -X POST http://localhost:8080/validate \
 Create a `guardian.yaml` file:
 
 ```yaml
-# Policy rules (Rego format or plain text descriptions)
+# Policy rules (natural-language prompts passed to the LLM reasoner)
 policies:
   - "no external http post except approved domains"
   - "mask pii fields before log write"
   - "require human review for model retrain"
 
-# Paths to Rego policy files
+# Paths to Rego policy files (evaluated by the OPA server; see opa_url)
 policy_paths:
   - "./policies/base.rego"
   - "./policies/security.rego"
 
 # OPA server URL (optional - for OPA server mode)
 # opa_url: "http://localhost:8181"
+
+# Audit log path (append-only, HMAC-signed JSONL)
+log_path: "/var/lib/guardian/log.jsonl"
+# signing_key_env: "GUARDIAN_SIGNING_KEY"  # hex/base64, 32 bytes (preferred in production)
 
 # LLM Reasoner configuration (optional)
 reasoner:
@@ -172,26 +176,22 @@ capabilities:
   ttl_seconds: 300  # 5 minutes
   algorithm: "HS256"
 
-# Immutable logging configuration
+# Structured logging (tracing): error, warn, info, debug, trace
 logging:
-  log_path: "/var/lib/.log.jsonl"
-  rotate_size_mb: 100
+  level: "info"
+  json_format: false
 
-# Performance optimizations
+# Cache configuration
 cache:
-  enable: true
+  enabled: true
   ttl_seconds: 300
   max_size: 1000
 
-# Hot reload configuration
-enable_hot_reload: true
-
-# Rate limiting configuration (optional)
-enable_rate_limiting: false
-rate_limits:
-  "action:file_write":
-    capacity: 100
-    refill_rate: 10  # requests per second
+# Rate limiting (token bucket, keyed per client)
+rate_limiting:
+  enabled: false
+  default_capacity: 100
+  default_refill_rate: 10.0  # requests per second
 ```
 
 ## 🏗️ Architecture
@@ -1056,6 +1056,12 @@ policy_paths:
 
 opa_url: "http://localhost:8181"  # Optional
 
+# Audit log path
+log_path: "/var/lib/guardian/log.jsonl"
+
+# Signing key: environment variable (hex/base64, 32 bytes), preferred in production
+signing_key_env: "GUARDIAN_SIGNING_KEY"
+
 # LLM reasoner
 reasoner:
   model: "local:mistral-7b"
@@ -1068,26 +1074,22 @@ capabilities:
   ttl_seconds: 300
   algorithm: "HS256"
 
-# Logging
+# Structured logging (tracing)
 logging:
-  log_path: "/var/lib/.log.jsonl"
-  rotate_size_mb: 100
+  level: "info"
+  json_format: false
 
 # Cache
 cache:
-  enable: true
+  enabled: true
   ttl_seconds: 300
   max_size: 1000
 
-# Hot reload
-enable_hot_reload: true
-
 # Rate limiting
-enable_rate_limiting: false
-rate_limits:
-  "action:file_write":
-    capacity: 100
-    refill_rate: 10
+rate_limiting:
+  enabled: false
+  default_capacity: 100
+  default_refill_rate: 10.0
 ```
 
 ## 📊 Performance Tuning

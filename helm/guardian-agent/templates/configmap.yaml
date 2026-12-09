@@ -13,8 +13,12 @@ data:
     {{- end }}
     
     policy_paths:
+    {{- if .Values.config.policyPaths }}
     {{- range .Values.config.policyPaths }}
       - {{ . | quote }}
+    {{- end }}
+    {{- else }}
+      []
     {{- end }}
     
     {{- if .Values.config.opaUrl }}
@@ -40,23 +44,20 @@ data:
     
     # Cache
     cache:
-      enable: {{ .Values.config.cache.enable }}
+      enabled: {{ .Values.config.cache.enable }}
       ttl_seconds: {{ .Values.config.cache.ttlSeconds }}
       max_size: {{ .Values.config.cache.maxSize }}
-    
-    # Hot reload
-    enable_hot_reload: {{ .Values.config.enableHotReload }}
-    
-    # Rate limiting
-    enable_rate_limiting: {{ .Values.config.enableRateLimiting }}
-    {{- if .Values.config.rateLimits }}
-    rate_limits:
-      {{- toYaml .Values.config.rateLimits | nindent 6 }}
-    {{- end }}
+
+    # Rate limiting (token bucket, keyed per client)
+    rate_limiting:
+      enabled: {{ .Values.config.enableRateLimiting }}
+      default_capacity: 100
+      default_refill_rate: 10.0
     
     # Phase 1: Retention
     retention:
       enabled: {{ .Values.config.retention.enabled }}
+      per_event_policies: {}
       default_policy:
         retention_days: {{ .Values.config.retention.defaultPolicy.retentionDays }}
         archive_after_days: {{ .Values.config.retention.defaultPolicy.archiveAfterDays }}
@@ -80,11 +81,10 @@ data:
     encryption:
       enabled: {{ .Values.config.encryption.enabled }}
       algorithm: {{ .Values.config.encryption.algorithm | quote }}
-      key_source:
-        {{- if eq .Values.config.encryption.keySource.type "Local" }}
-        Local:
-          path: {{ .Values.config.encryption.keySource.path | quote }}
-        {{- end }}
+      {{- if eq .Values.config.encryption.keySource.type "Local" }}
+      key_source: !Local
+        path: {{ .Values.config.encryption.keySource.path | quote }}
+      {{- end }}
       key_rotation_days: {{ .Values.config.encryption.keyRotationDays }}
       encrypt_archived: {{ .Values.config.encryption.encryptArchived }}
       encrypt_rotated: {{ .Values.config.encryption.encryptRotated }}

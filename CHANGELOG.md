@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Durable audit log option (planned)
 - HTTP-level load test in CI (planned)
 
+### Fixed
+
+- **Config contract:** the shipped `guardian.yaml`, the README examples, and the Helm `configmap.yaml` did not match the `GuardianConfig` schema and could not be loaded: `policy_paths` rendered as null, `log_path` and `rate_limiting` were missing required top-level keys, `cache.enable` was used instead of `cache.enabled`, the `retention` block was missing `per_event_policies`, `encryption.key_source` needed serde_yaml's tagged form (`!Local`), and one MCP regex contained an invalid YAML escape. Worse, the binary silently fell back to built-in defaults on parse failure, quietly disabling every configured compliance feature. The config files now parse; a regression test pins the shipped `guardian.yaml` to the schema; `guardian-server` fails fast with a clear error instead of silently running with defaults. Helm note: the `config.enableRateLimiting` value now maps to `rate_limiting.enabled` (per-action `rateLimits` were never read by the server).
+
 ## [0.2.0] - 2025-01-28
 
 ### Added
