@@ -50,16 +50,37 @@ persistence:
   size: 50Gi
   storageClass: "fast-ssd"
 
+# Authentication is ON by default (0.3.0). This key has no rbac.users
+# entry, so it is validation-only - use it for the application sending
+# /validate calls. Add admin users at runtime via POST /rbac/users (they
+# persist in the state directory), or extend the chart config.
+auth:
+  enabled: true
+  apiKeys:
+    "rotate-me-app-key": "app-validate"
+
+# Chart-config example: the retention block must be complete (the server
+# fails fast on schema violations), and encryption needs a usable key
+# source - Local (key file on the logs volume) is the implemented one.
 config:
   retention:
     enabled: true
     defaultPolicy:
       retentionDays: 180
+      archiveAfterDays: 30
+      deletionEnabled: true
+      legalHoldOverride: true
+    cronSchedule: "0 2 * * *"
   encryption:
     enabled: true
     keySource:
-      type: "AWSKMS"
-      keyId: "arn:aws:kms:us-east-1:123456789012:key/abc123"
+      type: "Local"
+      path: "/var/lib/guardian/keys/encryption_key"
+
+# A signing key makes device_id (and log verification) stable across
+# pod restarts; the chart reads it from GUARDIAN_SIGNING_KEY.
+secrets:
+  signingKey: "<hex or base64, 32 bytes>"
 ```
 
 ```bash
@@ -79,7 +100,10 @@ kubectl logs -n guardian-agent -l app=guardian
 
 ### Sidecar Pattern
 
-Guardian Agent is designed to run as a sidecar alongside your application containers:
+Guardian Agent is designed to run as a sidecar alongside your application containers.
+Since 0.3.0 the server authenticates by default: the application container must
+send its credential (an `X-API-Key` header, or a Bearer JWT) on every call. The
+shipped `examples/kubernetes-sidecar.yaml` demonstrates the full wiring.
 
 ```yaml
 apiVersion: v1
@@ -93,6 +117,11 @@ spec:
     env:
     - name: GUARDIAN_URL
       value: "http://localhost:8080"
+    - name: GUARDIAN_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: guardian-credentials
+          key: api-key
   
   - name: guardian
     image: guardian-agent:latest
@@ -110,6 +139,11 @@ spec:
     configMap:
       name: guardian-config
 ```
+
+For a loopback-only sidecar (no Service exposes the Guardian port), you can
+instead opt out explicitly in the config with `auth: {enabled: false}` - the
+server logs a loud startup warning, so the posture is always visible. See
+`examples/mcp-sidecar.yaml` for that pattern.
 
 ## Docker Deployment
 

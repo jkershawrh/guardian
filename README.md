@@ -542,6 +542,12 @@ services:
 
 ## 📊 Performance
 
+> **Note:** the numbers below are inherited targets from the project's early
+> marketing, not measured baselines — no HTTP load test has been run in CI, and
+> the criterion benches (which compile again since 0.3.0) measure the library
+> in-process only. Treat them as directional until measured; see
+> docs/NEXT_STEPS.md items 10–11.
+
 ### Benchmarks
 
 | Metric | Value |

@@ -1,4 +1,5 @@
 # ✅ MCP (Model Context Protocol) Monitoring - COMPLETE
+> **Status (2026-12-10): historical document.** Claims below were written before the 0.3.0 remediation and may be superseded; see CHANGELOG.md [0.3.0] for what actually shipped and docs/NEXT_STEPS.md for what genuinely remains open.
 
 ## 🎉 Implementation Summary
 

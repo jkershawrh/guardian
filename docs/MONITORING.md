@@ -8,41 +8,53 @@ Guardian Agent exposes Prometheus-compatible metrics at the `/metrics` endpoint.
 
 ### Available Metrics
 
+`GET /metrics` serves Prometheus text format (0.0.4). The JSON snapshot of the
+same counters is available on `GET /health`. Config changes and restarts do not
+reset counters (they are in-process; a restart resets them).
+
 #### Counter Metrics
 
 - `guardian_validations_total` - Total number of action validations
 - `guardian_validations_allowed` - Number of allowed validations
 - `guardian_validations_denied` - Number of denied validations
-- `guardian_cache_hits` - Number of cache hits
-- `guardian_cache_misses` - Number of cache misses
+- `guardian_cache_hits` / `guardian_cache_misses` - Cache counters (note: no response cache is implemented yet, so these stay at 0)
 - `guardian_errors_total` - Total number of errors
 - `guardian_llm_reasoning_total` - Number of LLM reasoning calls
 
 #### Error Metrics by Type
 
 - `guardian_errors_by_type{type="..."}` - Error count by error type
-  - Types: `PolicyValidation`, `OpaError`, `JwtError`, `IoError`, `SerializationError`, etc.
+  - Types recorded today: `policy_validation`, `llm_reasoning`, `capability_validation`
 
 #### Latency Metrics
 
-- `guardian_avg_latency_ms` - Average latency in milliseconds
-- `guardian_latency_histogram{le="..."}` - Latency histogram buckets
-  - Buckets: 1ms, 5ms, 10ms, 50ms, 100ms, 500ms, 1s, 5s
+- `guardian_validation_latency_seconds` - Histogram (cumulative buckets
+  `le="0.001"`, `0.005`, `0.01`, `0.05`, `0.1`, `0.5`, `1.0`, `5.0`,
+  `+Inf`; plus `_sum` and `_count`)
 
 ### Accessing Metrics
 
+Since 0.3.0, authentication is enabled by default: `/metrics` is a protected
+route. Either give the scraper a credential (see below), or - when the server
+is network-isolated - add `/metrics` to `auth.public_paths`.
+
 ```bash
-# Direct access
-curl http://localhost:8080/metrics
+# Direct access (server with authentication, X-API-Key)
+curl -H "X-API-Key: $GUARDIAN_API_KEY" http://localhost:8080/metrics
 
 # Kubernetes port forward
 kubectl port-forward svc/guardian-agent 8080:8080
-curl http://localhost:8080/metrics
+curl -H "X-API-Key: $GUARDIAN_API_KEY" http://localhost:8080/metrics
 ```
 
 ## Prometheus Integration
 
 ### ServiceMonitor (Prometheus Operator)
+
+Prometheus supports Bearer authorization and basic auth natively but not
+arbitrary headers, so for authenticated scraping either configure a JWT
+secret (`auth.jwt_secret` + Bearer token in the ServiceMonitor) or, when
+the server is network-isolated, put `/metrics` in `auth.public_paths`.
 
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -60,6 +72,9 @@ spec:
     path: /metrics
     interval: 30s
     scrapeTimeout: 10s
+    bearerTokenSecret:
+      name: guardian-scrape
+      key: token
 ```
 
 ### Prometheus Configuration
@@ -117,7 +132,7 @@ scrape_configs:
         "title": "Latency (P95)",
         "targets": [
           {
-            "expr": "histogram_quantile(0.95, guardian_latency_histogram)"
+            "expr": "histogram_quantile(0.95, sum by (le) (rate(guardian_validation_latency_seconds_bucket[5m])))"
           }
         ]
       },
@@ -152,7 +167,7 @@ groups:
           description: "Error rate is {{ $value }} errors/sec"
 
       - alert: GuardianAgentHighLatency
-        expr: guardian_avg_latency_ms > 100
+        expr: rate(guardian_validation_latency_seconds_sum[5m]) / rate(guardian_validation_latency_seconds_count[5m]) > 0.1
         for: 5m
         labels:
           severity: warning
@@ -312,15 +327,15 @@ kubectl top pod -l app.kubernetes.io/name=guardian-agent
 3. Check OPA connectivity if using OPA server
 4. Verify configuration is valid
 
-### Low Cache Hit Rate
+### Cache Counters at Zero
 
-1. Review policy complexity
-2. Check cache configuration (TTL, max size)
-3. Consider increasing cache size if memory allows
+No response cache is implemented yet: `guardian_cache_hits` and
+`guardian_cache_misses` are always 0 regardless of the `cache:` config
+section. Treat them as reserved names, not a health signal.
 
 ## Next Steps
 
-- [Configuration Guide](CONFIGURATION.md)
 - [Deployment Guide](DEPLOYMENT.md)
-- [Troubleshooting Guide](TROUBLESHOOTING.md)
+- [Full System Analysis](FULL_SYSTEM_ANALYSIS.md)
+- [Next Steps / Roadmap](NEXT_STEPS.md)
 

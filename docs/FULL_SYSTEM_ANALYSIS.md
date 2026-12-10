@@ -2,6 +2,20 @@
 
 A deep-dive analysis across **performance**, **security**, **compliance**, and **hardening** for the Guardian Agent codebase (as of current state).
 
+> **Status (2026-12-10):** this document is the pre-0.3.0 audit, preserved as the
+> record of what was found. A remediation pass on 2026-12-09 closed the majority
+> of the security and integrity gaps it identified — config-contract failures
+> and the silent-defaults fallback, decorative RBAC (now enforced per route),
+> the open admin plane (authentication now on by default), volatile
+> legal-hold/MFA/audit/RBAC state (now durable), the never-recorded metrics and
+> JSON `/metrics`, the broken benches and pyo3 bindings, and several integrity
+> hazards (silent signing-key regeneration, silent plaintext downgrade, dropped
+> capability tokens, the PII test echo). See `CHANGELOG.md` [0.3.0] for the
+> item-by-item record, and `docs/NEXT_STEPS.md` for what genuinely remains.
+> Items this audit raised that are still open at the time of writing: native
+> TLS, request timeouts, sync locks in the middleware hot paths, the spoofable
+> X-Forwarded-For client key, and the Phase 2/3 feature stubs.
+
 ---
 
 ## Executive Summary

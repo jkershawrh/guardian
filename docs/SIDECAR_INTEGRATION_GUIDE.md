@@ -1,6 +1,14 @@
 # Guardian Agent: Sidecar Integration Guide
 ## Complete Guide for Kubernetes, Docker, and Systemd Deployments
 
+> **Authentication (0.3.0+):** the server authenticates by default. Sidecar
+> consumers must send a credential (an `X-API-Key` header, conveniently
+> delivered via the `GUARDIAN_API_KEY` env var) unless the deployment explicitly
+> opts out with `auth: {enabled: false}` in the config — which the server loudly
+> warns about at startup. The examples below show both patterns; see
+> `examples/kubernetes-sidecar.yaml` (authenticated) and
+> `examples/mcp-sidecar.yaml` (loopback opt-out) for tested wiring.
+
 ---
 
 ## 📋 Table of Contents

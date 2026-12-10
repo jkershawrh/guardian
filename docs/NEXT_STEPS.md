@@ -2,100 +2,77 @@
 
 Prioritized roadmap to move from **~70%** toward **85%+** open source and production ready. Ordered by impact and feasibility.
 
+> **Status update, 2026-12-09/10:** the 0.3.0 remediation session landed most of
+> Phases 1–4 (see CHANGELOG [0.3.0] for the full record). Items below are marked
+> ✅ DONE with the commit that closed them. The remaining open items are the
+> honest residue — mostly hardening that needs real infrastructure (load tests,
+> CI) or new feature work (TLS, forensics, tenants, cloud backups).
+
 ---
 
 ## Phase 1: Quick wins (1–2 days)
 
-High impact, low effort. Do these first.
-
-| # | Step | Why | Action |
-|---|------|-----|--------|
-| 1 | **CONTRIBUTING.md** | Open source contributors need a path | Add: how to build, test, submit PRs, code style (fmt/clippy), branch policy. |
-| 2 | **SECURITY.md** | Expected for serious OSS; vulnerability handling | Add: how to report vulnerabilities (e.g. private email or GitHub Security Advisories), no public issues for vulns. |
-| 3 | **CHANGELOG.md** | Transparency and upgrade path | Add: file with [Keep a Changelog](https://keepachangelog.com/) format; seed with current version (0.2.0) and recent features (MFA, backup, audit, etc.). |
-| 4 | **Benchmarks in CI** | Catch performance regressions | In `.github/workflows/rust-ci.yml`: add job (e.g. Ubuntu) that runs `cargo bench --bench throughput --bench latency` and uploads or compares results (e.g. criterion’s baseline). |
-| 5 | **README “Production” note** | Set expectations | Add a short “Production deployment” or “Limitations” subsection: TLS via reverse proxy, per-route RBAC coming, audit/MFA in-memory; link to `docs/DEPLOYMENT.md` and `docs/FULL_SYSTEM_ANALYSIS.md`. |
-
-**Outcome:** OSS readiness ~85%; baseline tracking started.
+| # | Step | Status |
+|---|------|--------|
+| 1 | **CONTRIBUTING.md** | ✅ DONE (was already in place from the 0.2.0 launch) |
+| 2 | **SECURITY.md** | ✅ DONE (was already in place from the 0.2.0 launch) |
+| 3 | **CHANGELOG.md** | ✅ DONE (Keep-a-Changelog format, 0.3.0 release notes with breaking-change migration) |
+| 4 | **Benchmarks in CI** | ⚠️ PARTIAL: all four benches compile again (36f05f9: signatures fixed, `profile.bench panic=unwind`, criterion `async_tokio`), but no CI job runs them yet — and CI itself is dormant until the repo has a live Actions runner |
+| 5 | **README "Production" note** | ✅ DONE (limitations section rewritten per release; 0.3.0 auth posture stated) |
 
 ---
 
 ## Phase 2: Security & production (≈1 week)
 
-Critical for production and compliance.
-
-| # | Step | Why | Action |
-|---|------|-----|--------|
-| 6 | **Per-route RBAC** | Any authenticated user can call any route today | For admin/sensitive handlers, call `state.agent.check_permission(actor_id, Permission::X)` before acting; return `403 Forbidden` if missing. Map routes to permissions (e.g. backup → ManageRetention or Admin, user CRUD → ManageRBAC, policy reload → ManagePolicies). |
-| 7 | **TLS documentation** | Config implies TLS but code doesn’t implement it | In README and/or `docs/DEPLOYMENT.md`: state clearly “HTTPS: use a reverse proxy (nginx, Caddy, Traefik).” Optionally add a small “Production TLS” section with example proxy config. |
-| 8 | **Request timeout** | Slow clients can hold connections | Add a global or per-route request timeout (e.g. tower timeout layer, 30–60s) so long-running requests are aborted. |
-| 9 | **Async locks in middleware** | Sync Mutex/RwLock can block the async runtime under load | Replace `std::sync::Mutex` in `RateLimitStore` and `std::sync::RwLock` in `LockoutStore`/`SessionStore` with `tokio::sync::Mutex`/`RwLock` (or equivalent) so middleware doesn’t block the executor. |
-
-**Outcome:** Production readiness ~75%; RBAC and latency behavior improved.
+| # | Step | Status |
+|---|------|--------|
+| 6 | **Per-route RBAC** | ✅ DONE (4504aa9): authorization middleware inside the auth layer; route→permission matrix; denials audited as `rbac_denied`; loud posture warnings. Off by default (`rbac.enabled`), authentication on by default (0.3.0) |
+| 7 | **TLS documentation** | ✅ DONE: README + DEPLOYMENT state "reverse proxy for HTTPS"; native TLS remains backlog item 17 |
+| 8 | **Request timeout** | 🔴 OPEN: no global/per-route timeout layer; slow clients can hold connections |
+| 9 | **Async locks in middleware** | 🔴 OPEN: `std::sync` Mutex/RwLock still in the rate-limit/lockout/session hot paths |
 
 ---
 
 ## Phase 3: Observability & load (≈3–5 days)
 
-Validate and document real-world behavior.
-
-| # | Step | Why | Action |
-|---|------|-----|--------|
-| 10 | **One HTTP load test** | Today there’s no automated load validation | Add a minimal load test: e.g. `wrk` or `k6` script against `POST /validate` (or `GET /health`) in CI or `scripts/`. Record req/s and p95; document in README “Performance” section. |
-| 11 | **Baseline numbers in README** | Docs say “10k+ req/s” but it’s not measured in CI | After #10: update README/PERFORMANCE with “Measured with X (command, env)” and one line: e.g. “~N req/s, p95 Y ms on Z.” |
-| 12 | **Container image scan in CI** | Security best practice | In rust-ci (or separate workflow): add Trivy (or similar) scan of the built Docker image; fail or warn on HIGH/CRITICAL. |
-
-**Outcome:** Load and security posture visible; production readiness ~78%.
+| # | Step | Status |
+|---|------|--------|
+| 10 | **One HTTP load test** | 🔴 OPEN: no automated load validation yet |
+| 11 | **Baseline numbers in README** | 🔴 OPEN: the "10k+ req/s" table remains unmeasured; benches run in-process only |
+| 12 | **Container image scan in CI** | 🔴 OPEN: `cargo audit` job exists in rust-ci.yml; no image scan job (and CI is dormant until a live runner exists) |
 
 ---
 
 ## Phase 4: Durability & polish (≈1–2 weeks)
 
-Important for strict compliance and long-term OSS.
-
-| # | Step | Why | Action |
-|---|------|-----|--------|
-| 13 | **Durable audit log** | In-memory audit is lost on restart | Add optional file (or external) audit sink: e.g. append-only file or syslog; config toggle. Keep in-memory ring for fast reads; optionally “flush on shutdown.” |
-| 14 | **MFA secret persistence** | TOTP secrets lost on restart | Either: (a) persist encrypted MFA secrets (e.g. file or KMS/Vault), or (b) document clearly “MFA resets on restart” and recommend small instance count / sticky sessions. |
-| 15 | **API versioning / stability** | Contributors and integrators need expectations | Add a short “Versioning” or “API stability” note in README or CONTRIBUTING: e.g. “0.x = unstable; we’ll try not to break config/API without a minor bump and changelog.” |
-| 16 | **Stub documentation** | Forensics, analytics, regulatory, chain-of-custody return empty | In README or docs: one sentence per area: “Forensics/analytics/regulatory/chain-of-custody APIs are present; implementations are planned (see docs/FULL_SYSTEM_ANALYSIS.md).” |
-
-**Outcome:** Compliance story clearer; OSS and production ~82–85%.
+| # | Step | Status |
+|---|------|--------|
+| 13 | **Durable audit log** | ✅ DONE (db40de0): append-only JSONL journal in `state_dir`, replayed ring-capped at startup; legal holds and RBAC users durable too |
+| 14 | **MFA secret persistence** | ✅ DONE (db40de0): TOTP secrets persist to `state_dir` (0600); restarts no longer lock out enrolled users |
+| 15 | **API versioning / stability** | ✅ DONE: CHANGELOG preamble states the 0.x policy — breaking changes noted with migration guidance (as demonstrated by 0.3.0) |
+| 16 | **Stub documentation** | ✅ DONE: README Phase 2/3 feature list states per feature what is real, stubbed, or absent; FULL_SYSTEM_ANALYSIS carries a remediation banner |
 
 ---
 
 ## Phase 5: Later (backlog)
 
-Lower urgency or larger effort.
-
 | # | Step | Notes |
 |---|------|--------|
-| 17 | Native TLS (rustls) | Wire `tls` feature to rustls; bind TLS in `start_server` when enabled. |
-| 18 | Backup to S3/Azure | Implement real upload in `backup.rs` (e.g. aws-sdk-s3 / Azure Blob). |
-| 19 | Forensics implementation | Build index from log files; implement query/timeline/correlate. |
-| 20 | Per-request tenant context | Enforce tenant_id (header or claim) and scope data access in handlers. |
+| 17 | Native TLS (rustls) | 🔴 OPEN: wire `tls` feature to rustls; bind TLS in `start_server` when enabled |
+| 18 | Backup to S3/Azure | 🔴 OPEN: implement real upload in `backup.rs` |
+| 19 | Forensics implementation | 🔴 OPEN: build index from log files; implement query/timeline/correlate (API surface + fail-closed empty results exist; the decryption read path for encrypted logs belongs here too) |
+| 20 | Per-request tenant context | 🔴 OPEN: enforce tenant_id (header or claim) and scope data access in handlers (tenant definitions are real; isolation semantics are not) |
+| 21 | Response cache | 🔴 OPEN: `cache:` config parses and the counters exist, but nothing caches — either implement or remove the knobs |
+| 22 | Encryption key rotation | 🔴 OPEN: `/encryption/rotate` is an unimplemented stub returning an error; a rotation design must also solve the decrypt-read path |
+| 23 | AWS KMS / Azure key sources | 🔴 OPEN: permanent errors today; Vault and Local work. An enabled encryption that cannot initialize is fatal since 0f04d21 (never silent) |
 
 ---
 
-## Summary checklist
+## Recommended order for what remains
 
-**This week (Phase 1)**  
-- [ ] Add CONTRIBUTING.md  
-- [ ] Add SECURITY.md  
-- [ ] Add CHANGELOG.md (seed with 0.2.0)  
-- [ ] Run benchmarks in CI  
-- [ ] Add “Production / limitations” note in README  
-
-**Next (Phase 2)**  
-- [ ] Enforce per-route RBAC on admin/sensitive endpoints  
-- [ ] Document “TLS via reverse proxy” clearly  
-- [ ] Add request timeout  
-- [ ] Switch middleware to async locks  
-
-**Then (Phase 3–4)**  
-- [ ] One HTTP load test + document baseline  
-- [ ] Container scan in CI  
-- [ ] Durable audit (optional) and/or MFA persistence (or doc)  
-- [ ] API versioning note and stub docs  
+1. **Request timeout + async middleware locks** (items 8–9) — small, they close the last known hot-path weaknesses; the X-Forwarded-For client-key spoofing caveat in FULL_SYSTEM_ANALYSIS §2.2 should be addressed in the same pass (trust a proxy-supplied identity only behind a documented proxy, else derive from the socket).
+2. **HTTP load test + measured baselines** (items 10–11) — replaces the inherited marketing numbers with real ones; `cargo bench` can also join CI once a runner exists.
+3. **Native TLS** (17) — removes the reverse-proxy dependency for the simplest deployments.
+4. **Forensics + decrypt read path** (19, 22) — the first real feature investment; it unlocks the encrypted-logs story end to end.
 
 Use this as a living list: tick items in the repo or in this doc as you complete them.

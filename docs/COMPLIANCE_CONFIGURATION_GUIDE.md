@@ -19,6 +19,13 @@
 
 This guide covers configuration of all compliance features in Guardian Agent. Each feature can be enabled independently based on your compliance requirements.
 
+> **Authentication note (0.3.0+):** the server authenticates by default, so every API
+> endpoint below requires a credential (`X-API-Key` header or Bearer JWT) unless
+> you explicitly opt out in `auth`. Endpoints that manage compliance state
+> (retention, legal holds, encryption, RBAC) additionally require the
+> corresponding permission when `rbac.enabled` is set — see the README's
+> enforcement matrix.
+
 ### **Configuration File Structure**
 
 ```yaml
@@ -59,7 +66,9 @@ retention:
     archive_after_days: 30      # Archive after 30 days
     archive_location: "s3://my-bucket/archive"  # S3, Azure Blob, or local path
     deletion_enabled: true      # Allow deletion
-    legal_hold_override: true   # Skip deletion if on legal hold
+    # Note: deletion is skipped for any file on the legal-hold list (that is
+    # what enforces holds). The `legal_hold_override` field is parsed but not
+    # yet consulted by the retention job.
   
   # Per-event-type retention policies (optional)
   per_event_policies:

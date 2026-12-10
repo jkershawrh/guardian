@@ -45,13 +45,14 @@ Rounded: **~70%** open source + production ready.
 | **Core functionality** | Validation, logging, retention, PII, encryption, RBAC, MFA, backup | ✅ 90% |
 | **Security** | Auth, MFA, headers, sanitization, rate limit, lockout | ✅ 85% |
 | **Hardening** | CORS, request size, graceful shutdown, health probes | ✅ 85% |
-| **Per-route RBAC** | Not enforced (any authenticated user → all routes) | ❌ 0% |
+| **Per-route RBAC** | ✅ DONE (4504aa9): enforced per route inside the auth layer when `rbac.enabled`; denials audited. Still opt-in (`rbac.enabled` defaults off) | ✅ 90% |
 | **TLS** | Config only; “use reverse proxy”; no in-process TLS | ⚠️ 50% |
-| **Durability** | Audit/MFA in-memory; backup cloud stubbed | ⚠️ 50% |
-| **Observability** | Metrics, health, structured logging | ✅ 90% |
-| **Deploy** | Docker, Helm, examples | ✅ 85% |
-| **Load / perf validation** | No formal load tests; benchmarks in-process only | ⚠️ 40% |
-| **Stubs** | Forensics, analytics, regulatory, chain-of-custody empty | ⚠️ 60% |
+| **Durability** | ✅ DONE (db40de0): legal holds, MFA secrets, the audit journal and runtime RBAC users persist to `state_dir`; cloud backup still stubbed | ✅ 85% |
+| **Observability** | ✅ UPGRADED (601756a): real Prometheus text `/metrics`; latency/error/LLM counters actually recorded; JSON snapshot via `/health` | ✅ 90% |
+| **Deploy** | Docker, Helm, examples — all schemas verified parseable since e7e928c | ✅ 90% |
+| **Load / perf validation** | No formal load tests; benches compile again but run in-process only | ⚠️ 45% |
+| **Stubs** | Forensics, analytics, regulatory, chain-of-custody empty — but per-feature status now stated in README/docs (0f04d21) | ⚠️ 60% |
+| **Authentication default** | ✅ CHANGED (0.3.0): on by default; explicit opt-out warns loudly | ✅ 90% |
 
 **Rough score:** ~**65%** production ready.
 
@@ -63,9 +64,9 @@ Rounded: **~70%** open source + production ready.
 
 - **Open source:** 75% × 40% = 30%
 - **Production:** 65% × 60% = 39%
-- **Total:** **~69%** → **~70%**
+- **Total:** **~69%** → **~70%** *(pre-0.3.0 audit figures; the production scorecard above was updated post-remediation, so this total understates the current state — the remaining gap is load validation, native TLS and the feature stubs)*
 
-Interpretation: **Usable in production with a reverse proxy and known limitations** (e.g. no per-route RBAC, volatile audit/MFA). **Good as open source**; adding CONTRIBUTING, SECURITY, CHANGELOG and a bit of API policy would bring open source readiness into the high 80s.
+Interpretation (updated): with the 0.3.0 remediation, Guardian is **production-usable with a reverse proxy and an informed configuration** — authentication on by default, per-route RBAC available, durable compliance state, honest metrics — with named limitations (no native TLS, no load-test baselines, Phase 2/3 compliance features are documented stubs).
 
 ---
 

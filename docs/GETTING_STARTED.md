@@ -33,28 +33,54 @@ policies:
   - "allow file writes to /tmp"
   - "deny file writes to /etc"
 
+# No Rego policy files in this quick start (the rules above are prompts for
+# the optional LLM reasoner). Note: policy_paths, cache and rate_limiting
+# are required top-level keys - the server fails fast with a clear error if
+# they are missing.
+policy_paths: []
+
 # Log configuration
 log_path: "./guardian.log.jsonl"
+
+# Authentication is on by default since 0.3.0. Give yourself a key - the
+# curl examples below send it as an X-API-Key header. (Without a
+# credential configured, every non-health route answers 401.)
+auth:
+  enabled: true
+  jwt_secret: null
+  api_keys:
+    "dev-quick-start-key": "admin"
+
+cache:
+  enabled: false
+  ttl_seconds: 300
+  max_size: 100
+
+rate_limiting:
+  enabled: false
+  default_capacity: 100
+  default_refill_rate: 10.0
 ```
 
 ### 3. Run Guardian Agent
 
 ```bash
-# Run the server
-./target/release/guardian
-
-# Or with configuration
-GUARDIAN_CONFIG=guardian.yaml PORT=8080 ./target/release/guardian
+GUARDIAN_CONFIG=guardian.yaml PORT=8080 ./target/release/guardian-server
 ```
+
+(Running with no config file at all uses built-in defaults - which since
+0.3.0 means authentication on with no credentials, so only the health
+endpoints answer.)
 
 ### 4. Test It
 
 ```bash
-# Health check
+# Health check (public, no credential needed)
 curl http://localhost:8080/health
 
-# Validate an action
+# Validate an action (sends the API key)
 curl -X POST http://localhost:8080/validate \
+  -H "X-API-Key: dev-quick-start-key" \
   -H "Content-Type: application/json" \
   -d '{
     "action": {
@@ -66,6 +92,11 @@ curl -X POST http://localhost:8080/validate \
     }
   }'
 ```
+
+The verdict comes back `allowed: false` with a reason mentioning LLM
+reasoning: with no OPA server and no reachable reasoner, deny-by-default
+is the designed fail-closed behavior - wire an OPA server (`opa_url`) for
+real policy evaluation.
 
 ## Docker Quick Start
 
