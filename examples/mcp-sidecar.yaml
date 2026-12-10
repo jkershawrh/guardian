@@ -14,6 +14,27 @@ data:
       - "monitor all MCP tool calls"
       - "block unauthorized resource access"
     
+    policy_paths: []
+    
+    # Authentication: ON by default since 0.3.0. This monitoring example
+    # explicitly opts out (loopback-only sidecar, no Service consumers of
+    # :8081 in this manifest); see examples/kubernetes-sidecar.yaml for the
+    # authenticated production posture.
+    auth:
+      enabled: false
+      jwt_secret: null
+      api_keys: {}
+    
+    cache:
+      enabled: true
+      ttl_seconds: 300
+      max_size: 1000
+    
+    rate_limiting:
+      enabled: false
+      default_capacity: 100
+      default_refill_rate: 10.0
+    
     # MCP Monitoring configuration
     mcp:
       enabled: true
@@ -34,7 +55,7 @@ data:
       blocked_resource_patterns:
         - "^file:///etc/.*$"
         - "^file:///root/.*$"
-        - "^file://.*/\.(env|key|pem|secret)$"
+        - '^file://.*/\.(env|key|pem|secret)$'
         - "^file://.*passwords?.*$"
       # Allowed patterns (whitelist mode)
       allowed_tool_patterns:
@@ -46,18 +67,18 @@ data:
         - "^file:///var/data/.*$"
         - "^https://.*$"
     
-    # Compliance features
-    retention:
-      enabled: true
-      default_policy:
-        retention_days: 365  # Keep MCP audit logs for 1 year
+    # Compliance features. Sub-configs that are present must be complete
+    # (the server fails fast on schema violations); PII redaction is the
+    # useful one for a monitoring example, so retention stays disabled and
+    # encryption/rbac are simply omitted (defaults).
     pii:
       enabled: true
       default_method: "Hash"
-    encryption:
-      enabled: true
-    rbac:
-      enabled: true
+      per_type_methods:
+        Email: "Hash"
+        IPAddress: "Hash"
+      whitelist: []
+      blacklist: []
 
 ---
 apiVersion: apps/v1
@@ -132,9 +153,10 @@ spec:
       - name: config
         configMap:
           name: guardian-mcp-config
+      # emptyDir keeps this example self-contained; the PVC it previously
+      # referenced was never defined in this manifest.
       - name: logs
-        persistentVolumeClaim:
-          claimName: guardian-logs
+        emptyDir: {}
 
 ---
 apiVersion: v1

@@ -25,9 +25,24 @@ data:
     # Log configuration
     log_path: "/var/lib/guardian/log.jsonl"
     
+    # Authentication: ON by default since 0.3.0. This example demonstrates
+    # the production posture: an API key whose user exists under rbac.users
+    # below (so it carries the Admin role). The app container sends the
+    # same key via GUARDIAN_API_KEY.
+    auth:
+      enabled: true
+      jwt_secret: null
+      api_keys:
+        "change-me-rotate-in-production": "admin"
+      public_paths:
+        - "/health"
+        - "/health/live"
+        - "/health/ready"
+    
     # Phase 1: Retention configuration
     retention:
       enabled: true
+      per_event_policies: {}
       default_policy:
         retention_days: 90
         archive_after_days: 30
@@ -49,14 +64,16 @@ data:
       whitelist: []
       blacklist: []
     
-    # Phase 1: Encryption configuration
+    # Phase 1: Encryption configuration. Local key file (mounted below via
+    # the keys volume); AWS KMS is not implemented yet and, since 0.2.1,
+    # an enabled encryption that cannot initialize aborts startup instead
+    # of silently downgrading to plaintext.
     encryption:
       enabled: true
       algorithm: "Aes256Gcm"
-      key_source:
-        AWSKMS:
-          key_id: "arn:aws:kms:us-east-1:123456789012:key/abc123"
-          region: "us-east-1"
+      # Enum values use serde_yaml's tagged form: !Local, !Env, !HashiCorpVault
+      key_source: !Local
+        path: "/var/lib/guardian/keys/encryption_key"
       key_rotation_days: 90
       encrypt_archived: true
       encrypt_rotated: true
@@ -143,8 +160,9 @@ metadata:
   namespace: guardian-agent
 type: Opaque
 stringData:
-  # Signing key (auto-generated if not provided)
-  signing_key: ""
+  # API key the app container sends as X-API-Key (GUARDIAN_API_KEY below);
+  # "admin" exists in the config's rbac.users, so it carries the Admin role.
+  api-key: "change-me-rotate-in-production"
   # Encryption key path for local key source
   encryption_key_path: "/var/lib/guardian/keys/encryption_key"
 ---
@@ -186,6 +204,13 @@ spec:
         env:
         - name: GUARDIAN_URL
           value: "http://localhost:8081"
+        # Guardian 0.3.0+ authenticates; the value matches auth.api_keys in
+        # the ConfigMap and is sent as the X-API-Key header.
+        - name: GUARDIAN_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: guardian-secrets
+              key: api-key
       
       # Guardian Agent sidecar
       - name: guardian
